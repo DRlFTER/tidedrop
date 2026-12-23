@@ -1,5 +1,7 @@
 //! QS_DEMO=1: fake devices and transfers, to look at the windows without a
 //! phone. A development aid; nothing uses it otherwise.
+//! QS_DEMO=main, settings, copy, qr or popup shows one feature only, for the
+//! screenshots in the changelog (popup with --background).
 
 use super::*;
 
@@ -8,8 +10,14 @@ impl Hub {
         {
             let mut m = self.model();
             m.searching = true;
-            // Keeps this PC's real name out of screenshots
+            // Keeps this PC's real name and folders out of screenshots
             m.view.device_name = "My PC".into();
+            m.view.default_name = "My PC".into();
+            m.view.save_folder = None;
+            self.rqs
+                .lock()
+                .unwrap()
+                .set_download_path(Some(r"C:\Users\Public\Downloads".into()));
             let dev = |id: &str, name: &str, kind: &'static str| Device {
                 id: id.into(),
                 name: name.into(),
@@ -116,6 +124,32 @@ impl Hub {
                 size: 2_500_000,
                 folder: false,
             }];
+
+            let scene = std::env::var("QS_DEMO").unwrap_or_default();
+            if ["main", "settings", "copy", "qr", "popup"].contains(&scene.as_str()) {
+                m.view.copy_received = (scene != "copy").then_some(true);
+                m.view.devices.truncate(3);
+                m.view.devices[1].name = "Galaxy Tab".into();
+                // What has already arrived, and nothing else
+                m.view
+                    .transfers
+                    .retain(|t| scene == "popup" && (t.id == "i3" || t.id == "i4"));
+            }
+            match scene.as_str() {
+                "main" => {
+                    m.view.staged = vec![FileItem {
+                        path: "y".into(),
+                        name: "Holiday photos".into(),
+                        size: 48_000_000,
+                        folder: true,
+                    }];
+                }
+                "qr" => {
+                    m.view.devices.clear();
+                    m.view.qr_link = rqs_lib::qr::start().ok();
+                }
+                _ => {}
+            }
         }
         self.publish();
     }
