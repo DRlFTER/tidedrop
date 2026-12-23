@@ -67,6 +67,8 @@ pub struct InnerState {
     pub state: State,
     pub remote_device_info: Option<RemoteDeviceInfo>,
     pub pin_code: Option<String>,
+    /// The key exchange's auth string, which the PIN is made from
+    pub auth_string: Option<Vec<u8>>,
     pub transfer_metadata: Option<TransferMetadata>,
     pub transferred_files: HashMap<i64, InternalFileInfo>,
 

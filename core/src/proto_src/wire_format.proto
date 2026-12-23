@@ -43,6 +43,10 @@ message FileMetadata {
 
   // A uuid for the attachment. Should be unique across all attachments.
   optional int64 id = 6;
+
+  // The folder the file sits in, for a file sent as part of a folder:
+  // relative and '/'-separated, e.g. "Holiday/Day 1".
+  optional string parent_folder = 7;
 }
 
 // NEXT_ID=5
@@ -173,6 +177,10 @@ message PairedKeyEncryptionFrame {
 
   // An optional encrypted data in byte array format.
   optional bytes optional_signed_data = 3;
+
+  // Proof that the sender made the QR code the receiver scanned: an ECDSA
+  // signature of the UKEY2 auth string.
+  optional bytes qr_code_handshake_data = 4;
 }
 
 // A paired key verification result packet sent between devices.

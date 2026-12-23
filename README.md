@@ -19,7 +19,7 @@ Works with Quick Share. Free, open source, no account.
 
 <img src="docs/demo.gif" width="540" alt="Right-click a file in Explorer, choose Send, pick your phone, and it is sent">
 
-<sub>Windows 11 only · Folders can't be sent yet · The installer isn't code-signed yet</sub>
+<sub>Windows 11 only · The installer isn't code-signed yet</sub>
 
 </div>
 
@@ -43,7 +43,17 @@ Task Manager shows it. Google's app is version 1.0.2757.0, signed out.</sub>
 
 ## Features
 
-- **Both directions.** Files, photos, videos, text and links.
+- **Both directions.** Files, folders, photos, videos, text and links.
+- **Ready to paste.** Say yes when the app asks, and what arrives is also
+  copied to the clipboard, so <kbd>Ctrl</kbd>+<kbd>V</kbd> puts it wherever you
+  want it. The switch is in Settings (the gear).
+- **Drag it out.** Pull a received file, folder or piece of text straight off
+  the popup and drop it wherever you want it.
+- **A place to park files.** Drop files on the window without picking a device,
+  then drag them out wherever you like, or copy them with
+  <kbd>Ctrl</kbd>+<kbd>C</kbd>.
+- **Your folder, your name.** Settings is also where you pick the folder
+  received files go to (Downloads unless you change it) and rename the PC.
 - **No router needed.** With **Direct link** on, the phone finds the PC over
   Bluetooth and the transfer moves to the PC's own Wi-Fi network.
 - **Safe to leave running.** Nothing arrives until you press Accept, and a PIN
@@ -66,8 +76,8 @@ Task Manager shows it. Google's app is version 1.0.2757.0, signed out.</sub>
 |---|---|
 | **PC** | Windows 11, 64-bit. Windows 10 is untested. |
 | **Phone** | Android with Quick Share. Tested with a Galaxy S24. |
-| **With Direct link off** | Both on the same Wi-Fi network. Bluetooth helps the PC show up. |
-| **For Direct link** | Bluetooth with LE advertising, and Wi-Fi Direct. The switch is greyed out if your PC lacks them. |
+| **With Direct link off** | Both on the same network; the PC can be on a cable. Bluetooth helps the phone show up, and a QR code does the job without it. |
+| **For Direct link** | Bluetooth with LE advertising, and Wi-Fi Direct. The switch, in Settings, is greyed out if your PC lacks them. |
 
 ## Install
 
@@ -94,12 +104,14 @@ keep and run `tidedrop.exe`. If a firewall warning appears in the app, press
 
 1. On the phone, select something, tap **Share → Quick Share**.
 2. Tap your PC.
-3. Press **Accept** on the PC. Files land in **Downloads**.
+3. Press **Accept** on the PC. Files land in **Downloads**, or the folder you
+   picked in Settings.
 
 ### PC → phone
 
 1. On the phone, open Quick Share and set it to **Everyone**, with the screen on.
-2. On the PC, drop files onto the phone's icon (or click it and choose files).
+2. On the PC, drop files or folders onto the phone's icon, or click it and
+   choose files.
 3. Accept on the phone.
 
 Phone not on the same Wi-Fi? Choose **Use this PC's Wi-Fi** and scan the QR code
@@ -111,6 +123,9 @@ with the phone's camera.
 |---|---|---|
 | **On** (default) | Found over Bluetooth, sent over the PC's own Wi-Fi network | Shared Wi-Fi, or *Use this PC's Wi-Fi* |
 | **Off** | Over your shared Wi-Fi network | Shared Wi-Fi, or *Use this PC's Wi-Fi* |
+
+Even with Direct link on, the PC is also found over the network when it is on a
+cable, or when Windows won't send the Bluetooth beacon.
 
 ### Speed
 
@@ -129,13 +144,16 @@ so its internet) until the transfer ends. It is still experimental.
 
 **The phone doesn't see the PC**
 - Turn on Bluetooth on the PC.
-- Check that both are on the same network, or turn **Direct link** on.
+- Check that both are on the same network, or turn **Direct link** on in Settings.
 - Set the PC to **Visible to everyone** (the menu at the bottom of the window).
 - Still having trouble on a Samsung phone? Try turning **Share with Apple
   devices** off in Quick Share settings.
 
 **The PC doesn't see the phone**
 - Set Quick Share on the phone to **Everyone** and keep the screen on.
+- Click **Show a QR code** (or **Phone not listed?**) and scan it with the
+  phone's camera. This needs no Bluetooth, so it is the way on many desktop PCs.
+  The phone and PC must be on the same network.
 - Use **Use this PC's Wi-Fi** instead.
 
 **Something else** — the log is at `%LOCALAPPDATA%\Tidedrop\tidedrop.log`.

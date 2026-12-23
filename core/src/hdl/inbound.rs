@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::anyhow;
@@ -34,8 +35,8 @@ use crate::securemessage::{
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
     aes_cbc_decrypt, aes_cbc_encrypt, encode_point, gen_ecdsa_keypair, gen_random,
-    get_download_dir, hkdf_extract_expand, sanitize_file_name, stream_read_exact,
-    to_four_digit_string, DeviceType, RemoteDeviceInfo, PROGRESS_INTERVAL,
+    get_download_dir, hkdf_extract_expand, plan_destinations, sanitize_file_name,
+    stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo, PROGRESS_INTERVAL,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -66,21 +67,45 @@ pub struct InboundRequest {
     length_read: usize,
     /// When progress was last reported to the front end
     last_progress: Option<Instant>,
+    /// Folders made for this transfer, parents before children
+    created_folders: Vec<PathBuf>,
 }
 
 /// A transfer that ends early (cancel, disconnect, app quit) would otherwise
 /// leave half-written files in the download folder.
 impl Drop for InboundRequest {
     fn drop(&mut self) {
+        // Files leave the list as they complete
+        let unfinished = !self.state.transferred_files.is_empty();
         for info in self.state.transferred_files.values_mut() {
             // Close the handle before deleting
-            if info.file.take().is_some() && info.bytes_transferred < info.total_size {
+            if info.file.take().is_some()
+                && (info.bytes_transferred < info.total_size || info.total_size == 0)
+            {
                 if let Err(e) = std::fs::remove_file(&info.file_url) {
                     warn!("Couldn't remove partial file {:?}: {e}", info.file_url);
                 }
             }
         }
+        if unfinished {
+            // Deepest first; one that still holds a whole file stays
+            for folder in self.created_folders.iter().rev() {
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
     }
+}
+
+/// Create `folder`, noting the ones that weren't there before.
+fn create_folders(folder: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let missing: Vec<PathBuf> = folder
+        .ancestors()
+        .take_while(|a| !a.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    std::fs::create_dir_all(folder)?;
+    made.extend(missing.into_iter().rev());
+    Ok(())
 }
 
 impl InboundRequest {
@@ -97,6 +122,7 @@ impl InboundRequest {
             length_buf: [0; 4],
             length_read: 0,
             last_progress: None,
+            created_folders: Vec::new(),
             socket,
             state: InnerState {
                 id,
@@ -772,8 +798,6 @@ impl InboundRequest {
                                 current_offset as u64,
                             )?;
                             file_internal.bytes_transferred += chunk_size as i64;
-                            let file_done =
-                                file_internal.bytes_transferred == file_internal.total_size;
 
                             self.update_state(
                                 |e| {
@@ -784,7 +808,13 @@ impl InboundRequest {
                                 false,
                             )
                             .await;
-                            self.report_progress(file_done).await;
+                            // Not forced per file: a folder can hold thousands
+                            let all_in = self
+                                .state
+                                .transfer_metadata
+                                .as_ref()
+                                .is_some_and(|m| m.ack_bytes >= m.total_bytes);
+                            self.report_progress(all_in).await;
                         } else if (chunk.flags() & 1) == 1 {
                             self.state.transferred_files.remove(&payload_id);
                             if self.state.transferred_files.is_empty() {
@@ -954,24 +984,24 @@ impl InboundRequest {
             let mut total_bytes: u64 = 0;
             let mut paths = Vec::with_capacity(introduction.file_metadata.len());
 
-            for file in &introduction.file_metadata {
-                // The name comes from the other device, so never use it as a path
+            // Names and folders come from the other device, so they are
+            // cleaned before being used as paths
+            let sent: Vec<(&str, &str)> = introduction
+                .file_metadata
+                .iter()
+                .map(|f| (f.name(), f.parent_folder()))
+                .collect();
+            let dests = plan_destinations(&get_download_dir(), &sent, |p| p.exists());
+
+            for (file, dest) in introduction.file_metadata.iter().zip(dests) {
                 let name = sanitize_file_name(file.name());
                 info!("File name: {name}");
-
-                let mut dest = get_download_dir().join(&name);
-                let mut counter = 1;
-                while dest.exists()
-                    || self.state.transferred_files.values().any(|f| f.file_url == dest)
-                {
-                    dest = get_download_dir().join(format!("{counter}_{name}"));
-                    counter += 1;
-                }
                 info!("Destination: {:?}", dest);
 
                 let info = InternalFileInfo {
                     payload_id: file.payload_id(),
                     file_url: dest,
+                    parent_folder: None,
                     bytes_transferred: 0,
                     total_size: file.size(),
                     file: None,
@@ -1168,6 +1198,9 @@ impl InboundRequest {
         for id in ids {
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
 
+            if let Some(folder) = mfi.file_url.parent() {
+                create_folders(folder, &mut self.created_folders)?;
+            }
             let file = File::create(&mfi.file_url)?;
             info!("Created file: {:?}", &file);
             mfi.file = Some(file);
@@ -1484,7 +1517,7 @@ impl InboundRequest {
     }
 
     /// Tell the front end how many bytes have arrived, at most every
-    /// PROGRESS_INTERVAL unless `now` (a file just completed).
+    /// PROGRESS_INTERVAL unless `now` (everything has arrived).
     async fn report_progress(&mut self, now: bool) {
         let due = self
             .last_progress

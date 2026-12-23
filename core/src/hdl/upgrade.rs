@@ -233,7 +233,7 @@ mod windows_impl {
     /// network stays up a little longer, so it doesn't vanish under a phone
     /// that is still cleaning up, and a quick retry finds it ready.
     #[derive(Debug)]
-    pub struct Hotspot(Option<Arc<Network>>);
+    pub struct Hotspot(Option<Arc<Network>>, Option<crate::utils::Hosting>);
 
     impl Hotspot {
         fn network(&self) -> &Network {
@@ -260,7 +260,7 @@ mod windows_impl {
 
         fn hold(network: Arc<Network>) -> Self {
             network.users.fetch_add(1, Ordering::Relaxed);
-            Self(Some(network))
+            Self(Some(network), None)
         }
 
         /// The network, started if need be. With `paused`, the PC's Wi-Fi has
@@ -470,7 +470,9 @@ mod windows_impl {
     /// With `paused`, the PC has just left its Wi-Fi: a network still up
     /// from before is restarted on the freed radio, unless a transfer uses it.
     pub async fn host(paused: Option<Paused>) -> Result<Hotspot, anyhow::Error> {
-        let hotspot = Hotspot::acquire(paused).await?;
+        let mut hotspot = Hotspot::acquire(paused).await?;
+        // A phone that joins it can only find us there
+        hotspot.1 = Some(crate::utils::Hosting::new());
         info!(
             "Own network: {} up at {}{}",
             hotspot.ssid(),

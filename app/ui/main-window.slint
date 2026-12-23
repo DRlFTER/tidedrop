@@ -1,5 +1,6 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Btn, Caption, Avatar, Enter, Icons } from "components.slint";
+import { Btn, Caption, Avatar, Enter, Icons, Draggable } from "components.slint";
 
 export struct DeviceRow {
     id: string,
@@ -245,8 +246,10 @@ component OwnNetworkPanel inherits Rectangle {
     in property <string> can-pause;
     /// The network this PC left for full speed; empty if it hasn't
     in property <string> paused-from;
+    in property <bool> can-wake;
     callback stop();
     callback faster();
+    callback show-qr();
 
     VerticalLayout {
         alignment: center;
@@ -321,9 +324,88 @@ component OwnNetworkPanel inherits Rectangle {
                 label: "Faster: leave " + root.can-pause + " while this network is on";
                 clicked => { root.faster(); }
             }
+            // Joining the network isn't enough if we can't wake the phone
+            if root.state == 2 && !root.can-wake: Btn {
+                text: "Quick Share code";
+                accent: true;
+                clicked => { root.show-qr(); }
+            }
             Btn {
                 text: "Turn off";
                 clicked => { root.stop(); }
+            }
+        }
+    }
+}
+
+/// Quick Share's own QR code: a phone that scans it announces itself, without
+/// hearing us over Bluetooth
+component QrPanel inherits Rectangle {
+    in property <image> qr;
+    in property <bool> has-staged;
+    /// Offer our own Wi-Fi, for a phone on no shared network
+    in property <bool> offer-own-network;
+    callback close();
+    callback use-own-network();
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 184px;
+                height: 184px;
+                background: #ffffff;
+                border-radius: Theme.radius-card;
+                border-width: 1px;
+                border-color: Theme.stroke;
+                Image {
+                    x: 8px;
+                    y: 8px;
+                    width: 168px;
+                    height: 168px;
+                    source: root.qr;
+                    image-rendering: pixelated;
+                    accessible-role: image;
+                    accessible-label: "Quick Share code";
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Scan with your phone's camera";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                Caption {
+                    text: root.has-staged
+                        ? "Keep the phone on the same network as this PC. The files send as soon as it appears."
+                        : "Keep the phone on the same network as this PC. It appears here once it has scanned.";
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    max-width: 300px;
+                }
+            }
+            if root.offer-own-network: HorizontalLayout {
+                alignment: center;
+                padding-top: 8px;
+                Link {
+                    text: "Phone not on the same network? Use this PC's Wi-Fi";
+                    clicked => { root.use-own-network(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            Btn {
+                text: "Close";
+                clicked => { root.close(); }
             }
         }
     }
@@ -333,11 +415,14 @@ component Searching inherits Rectangle {
     in property <bool> can-host;
     in property <bool> can-wake;
     callback use-own-network();
+    callback show-qr();
+    /// Too short for the animation and everything under it
+    property <bool> cramped: self.height < 400px;
     VerticalLayout {
         alignment: center;
         spacing: 24px;
 
-        Rectangle {
+        if !root.cramped: Rectangle {
             height: 192px;
             Rectangle {
                 width: 192px;
@@ -369,10 +454,27 @@ component Searching inherits Rectangle {
                 Caption {
                     text: root.can-wake
                         ? "Unlock your phone and set Quick Share to Everyone. Drop files here to have them ready."
-                        : "This PC has no Bluetooth, so your phone may not appear by itself. Open Quick Share on it and keep the screen on.";
+                        : "This PC can't wake your phone over Bluetooth, so it won't appear by itself. Show a code and scan it with the phone.";
                     wrap: word-wrap;
                     horizontal-alignment: center;
                     max-width: 288px;
+                }
+            }
+            if !root.can-wake: HorizontalLayout {
+                alignment: center;
+                padding-top: 8px;
+                Btn {
+                    text: "Show QR code";
+                    accent: true;
+                    clicked => { root.show-qr(); }
+                }
+            }
+            if root.can-wake: HorizontalLayout {
+                alignment: center;
+                padding-top: 8px;
+                Link {
+                    text: "Phone not showing up? Show a QR code";
+                    clicked => { root.show-qr(); }
                 }
             }
             if root.can-host: HorizontalLayout {
@@ -390,10 +492,11 @@ component Searching inherits Rectangle {
 component Switch inherits Rectangle {
     in property <bool> checked;
     in property <string> label;
-    /// Greyed out and not clickable when false; hovering still reports
+    /// What it switches, for screen readers, where the label doesn't say
+    in property <string> name;
+    /// Greyed out and not clickable when false
     in property <bool> available: true;
     callback toggled();
-    out property <bool> hover: touch.has-hover;
     // Only as wide as it needs, so the device name gets the room
     horizontal-stretch: 0;
     border-radius: 6px;
@@ -402,7 +505,12 @@ component Switch inherits Rectangle {
     accessible-role: switch;
     accessible-checkable: true;
     accessible-checked: root.checked;
-    accessible-label: root.label;
+    accessible-label: root.name != "" ? root.name : root.label;
+    accessible-action-default => {
+        if (root.available) {
+            root.toggled();
+        }
+    }
 
     HorizontalLayout {
         opacity: root.available ? 1 : 0.4;
@@ -441,6 +549,130 @@ component Switch inherits Rectangle {
             if (root.available) {
                 root.toggled();
             }
+        }
+    }
+}
+
+/// One setting's box on the settings page
+component Card inherits Rectangle {
+    in property <length> pad-right: 16px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    border-radius: Theme.radius-card;
+    VerticalLayout {
+        padding: 16px;
+        padding-right: root.pad-right;
+        spacing: 10px;
+        @children
+    }
+}
+
+/// What a setting is called, and what it does
+component SettingText inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    alignment: center;
+    spacing: 2px;
+    Text {
+        text: root.title;
+        font-size: 14px;
+        color: Theme.text;
+        wrap: word-wrap;
+    }
+    Caption {
+        text: root.detail;
+        wrap: word-wrap;
+    }
+}
+
+/// The device name as a text box. Enter or leaving it saves, Esc puts it back.
+component NameField inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    callback edited(string);
+    callback done();
+    callback left();
+    callback abandon();
+
+    height: 32px;
+    background: Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-edge;
+    border-radius: Theme.radius;
+    // The stored name can come back tidied up
+    changed value => {
+        if (input.text != self.value) {
+            input.text = self.value;
+        }
+    }
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape && input.has-focus) {
+                root.abandon();
+                input.text = root.value;
+                root.done();
+                return accept;
+            }
+            return reject;
+        }
+        if input.has-focus: Rectangle {
+            x: 1px;
+            y: parent.height - 2px;
+            width: parent.width - 2px;
+            height: 2px;
+            background: Theme.accent;
+        }
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            vertical-alignment: center;
+            font-size: 14px;
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            single-line: true;
+            accessible-label: "Device name";
+            init => { self.text = root.value; }
+            edited => { root.edited(self.text); }
+            accepted => { root.done(); }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.left();
+                }
+            }
+        }
+        if input.text == "": Text {
+            x: 10px;
+            text: root.placeholder;
+            font-size: 14px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// A key on the keyboard
+component KeyCap inherits Rectangle {
+    in property <string> text;
+    min-width: 32px;
+    height: 32px;
+    background: Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-edge;
+    border-radius: Theme.radius;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.text;
+            font-size: 14px;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }
@@ -599,17 +831,69 @@ export component MainWindow inherits Window {
     callback set-direct(bool);
     callback allow-firewall();
     callback rename(string);
-    callback open-downloads();
+    callback open-save-folder();
     callback use-own-network();
     callback stop-own-network();
     callback own-network-faster();
+    /// The Quick Share QR code is up, with the code to draw
+    in property <bool> qr-shown;
+    in property <image> qr-code;
+    callback show-qr();
+    callback hide-qr();
     callback paste();
+    /// What arrives goes on the clipboard
+    in property <bool> copy-received;
+    /// The user hasn't said yet whether it should
+    in property <bool> ask-copy;
+    callback set-copy-received(bool);
+    /// Where received files go: its name for the button, and the whole path
+    in property <string> folder-name: "Downloads";
+    in property <string> folder-path;
+    /// Something other than Downloads was picked
+    in property <bool> folder-custom;
+    /// The picked folder, if it isn't there any more
+    in property <string> folder-missing;
+    callback choose-folder();
+    callback reset-folder();
+    /// The waiting files are being pulled out of the window
+    callback drag-staged();
+    callback copy-staged();
 
+    property <bool> settings-open: false;
+    /// Ctrl+C took the files now waiting
+    property <bool> staged-copied;
+    changed staged-title => { self.staged-copied = false; }
+    changed staged-detail => { self.staged-copied = false; }
+    /// The name as typed on the settings page
+    property <string> name-draft;
     property <bool> editing: false;
     property <bool> abandoned: false;
-    property <bool> direct-hover: false;
 
     init => { paste-scope.focus(); }
+    function save-name() {
+        if (root.name-draft != root.device-name) {
+            root.rename(root.name-draft);
+        }
+    }
+    function close-settings() {
+        if (root.settings-open) {
+            // Leaving the page keeps a name that was typed but not entered
+            root.save-name();
+            paste-scope.focus();
+            root.settings-open = false;
+        }
+    }
+    changed device-name => { self.name-draft = self.device-name; }
+    changed drag-active => {
+        if (self.drag-active) {
+            self.close-settings();
+        }
+    }
+    changed has-staged => {
+        if (self.has-staged) {
+            self.close-settings();
+        }
+    }
     // Back to pasting once the name is no longer being edited
     changed editing => {
         if (!self.editing) {
@@ -620,13 +904,25 @@ export component MainWindow inherits Window {
     // Ctrl+V adds files, a copied picture or text, as if dropped here
     paste-scope := FocusScope {
         key-pressed(event) => {
-            if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
+            if (event.text == Key.Escape && root.settings-open) {
+                root.close-settings();
+                return accept;
+            }
+            if (root.has-staged && !root.settings-open && !root.ask-copy
+                    && event.modifiers.control && (event.text == "c" || event.text == "C")) {
+                root.copy-staged();
+                root.staged-copied = true;
+                return accept;
+            }
+            if (!root.settings-open && !root.ask-copy
+                    && event.modifiers.control && (event.text == "v" || event.text == "V")) {
                 root.paste();
                 return accept;
             }
             return reject;
         }
     VerticalLayout {
+        visible: !root.settings-open;
         // Nearby devices
         area := Rectangle {
             vertical-stretch: 1;
@@ -642,12 +938,25 @@ export component MainWindow inherits Window {
             property <int> rows: Math.ceil(count / cols);
             property <length> content-h: rows * cell-h + Math.max(0, rows - 1) * gap-y + 2 * pad;
 
-            if root.devices.length == 0 && root.own-network == 0: Searching {
+            if root.devices.length == 0 && root.own-network == 0 && !root.qr-shown: Searching {
                 can-host: root.can-host;
                 can-wake: root.can-wake;
                 use-own-network => { root.use-own-network(); }
+                show-qr => { root.show-qr(); }
             }
-            if root.devices.length == 0 && root.own-network != 0: OwnNetworkPanel {
+            if root.qr-shown: QrPanel {
+                qr: root.qr-code;
+                has-staged: root.has-staged;
+                offer-own-network: root.can-host && root.own-network == 0;
+                close => { root.hide-qr(); }
+                use-own-network => {
+                    root.hide-qr();
+                    root.use-own-network();
+                }
+            }
+            if root.devices.length == 0 && root.own-network != 0 && !root.qr-shown: OwnNetworkPanel {
+                can-wake: root.can-wake;
+                show-qr => { root.show-qr(); }
                 state: root.own-network;
                 ssid: root.own-ssid;
                 password: root.own-password;
@@ -658,7 +967,7 @@ export component MainWindow inherits Window {
                 faster => { root.own-network-faster(); }
             }
 
-            if root.devices.length > 0: Flickable {
+            if root.devices.length > 0 && !root.qr-shown: Flickable {
                 content-height: Math.max(area.content-h, area.height);
                 content-width: self.width;
                 interactive: false;
@@ -670,7 +979,7 @@ export component MainWindow inherits Window {
                     property <int> in-row: Math.min(area.cols, area.count - row-index * area.cols);
                     data: device;
                     staged: root.has-staged;
-                    drag-active: root.drag-active;
+                    drag-active: root.drag-active && !root.ask-copy;
                     drag-x: root.drag-x;
                     drag-y: root.drag-y;
                     x: (area.width - in-row * area.cell-w - (in-row - 1) * area.gap-x) / 2
@@ -700,6 +1009,11 @@ export component MainWindow inherits Window {
                 border-width: 1px;
                 border-color: Theme.stroke;
                 border-radius: Theme.radius-card;
+                // Pull them out again, into a folder, a chat or onto a device
+                Draggable {
+                    mouse-cursor: grab;
+                    drag => { root.drag-staged(); }
+                }
                 HorizontalLayout {
                     padding: 12px;
                     spacing: 12px;
@@ -721,7 +1035,10 @@ export component MainWindow inherits Window {
                             color: Theme.text;
                             overflow: elide;
                         }
-                        Caption { text: root.staged-detail; overflow: elide; }
+                        Caption {
+                            text: root.staged-copied ? "Copied. Paste it anywhere" : root.staged-detail;
+                            overflow: elide;
+                        }
                     }
                     Btn {
                         flat: true;
@@ -871,16 +1188,12 @@ export component MainWindow inherits Window {
                 overflow: elide;
                 text: root.drag-active
                     ? (root.drop-target != "" ? "Release to send" : "Drop on a device to send")
-                    : root.direct-hover
-                        ? (root.direct-blocked != "" ? root.direct-blocked : root.direct
-                            ? "Phones connect over Bluetooth, then a direct Wi-Fi link"
-                            : "Phones connect over your Wi-Fi network")
-                        : root.devices.length > 0 ? "Drop or paste files, or click a device" : "";
+                    : root.devices.length > 0 ? "Drop or paste files, or click a device" : "";
             }
-            if root.can-host && root.devices.length > 0 && root.own-network == 0 && !root.drag-active && !root.direct-hover: Link {
+            if root.devices.length > 0 && !root.qr-shown && !root.drag-active: Link {
                 vertical-alignment: center;
                 text: "Phone not listed?";
-                clicked => { root.use-own-network(); }
+                clicked => { root.show-qr(); }
             }
         }
 
@@ -1018,12 +1331,18 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Switch {
-                        label: "Direct link";
-                        checked: root.direct;
-                        available: root.direct-blocked == "";
-                        toggled => { root.set-direct(!root.direct); }
-                        changed hover => { root.direct-hover = self.hover; }
+                    Btn {
+                        flat: true;
+                        width: 32px;
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("icons/settings.svg");
+                        label: "Settings";
+                        clicked => {
+                            // Finishes a rename that's still open
+                            paste-scope.focus();
+                            root.name-draft = root.device-name;
+                            root.settings-open = true;
+                        }
                     }
                 }
 
@@ -1037,9 +1356,197 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Btn {
-                        text: "Downloads";
+                        text: root.folder-name;
                         icon: @image-url("icons/download.svg");
-                        clicked => { root.open-downloads(); }
+                        label: "Open " + root.folder-name;
+                        // A long folder name is cut short before it widens the window
+                        min-width: 96px;
+                        clicked => { root.open-save-folder(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Over the window's usual contents
+    if root.settings-open: VerticalLayout {
+        padding-top: 12px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: start;
+            Btn {
+                flat: true;
+                width: 32px;
+                icon: @image-url("icons/back.svg");
+                label: "Back";
+                clicked => { root.close-settings(); }
+            }
+            Text {
+                text: "Settings";
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            // Scrolls up and down only; text wraps to the window
+            content-width: self.visible-width;
+            VerticalLayout {
+                alignment: start;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-bottom: 16px;
+                spacing: 8px;
+
+                Card {
+                    SettingText {
+                        title: "Device name";
+                        detail: "What phones see. Leave it empty to use this PC's own name.";
+                    }
+                    NameField {
+                        value: root.name-draft;
+                        placeholder: root.default-name;
+                        edited(name) => { root.name-draft = name; }
+                        done => { paste-scope.focus(); }
+                        left => { root.save-name(); }
+                        abandon => { root.name-draft = root.device-name; }
+                    }
+                }
+
+                Card {
+                    pad-right: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingText {
+                            title: "Direct link";
+                            // Why it's greyed out, or what the position means
+                            detail: root.direct-blocked != "" ? root.direct-blocked : root.direct
+                                ? "Phones connect over Bluetooth, then a direct Wi-Fi link"
+                                : "Phones connect over your Wi-Fi network";
+                        }
+                        Switch {
+                            label: root.direct ? "On" : "Off";
+                            name: "Direct link";
+                            checked: root.direct;
+                            available: root.direct-blocked == "";
+                            toggled => { root.set-direct(!root.direct); }
+                        }
+                    }
+                }
+
+                Card {
+                    SettingText {
+                        title: "Save received files to";
+                        detail: root.folder-path;
+                    }
+                    if root.folder-missing != "": Caption {
+                        text: root.folder-missing + " can't be found, so files go to Downloads for now.";
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Btn {
+                            text: "Change";
+                            label: "Change where received files are saved";
+                            clicked => { root.choose-folder(); }
+                        }
+                        if root.folder-custom: Btn {
+                            text: "Use Downloads";
+                            clicked => { root.reset-folder(); }
+                        }
+                    }
+                }
+
+                Card {
+                    pad-right: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingText {
+                            title: "Copy what you receive";
+                            detail: "Files, pictures, text and links go straight to the clipboard, ready to paste. This replaces what you had copied.";
+                        }
+                        Switch {
+                            label: root.copy-received ? "On" : "Off";
+                            name: "Copy what you receive";
+                            checked: root.copy-received;
+                            toggled => { root.set-copy-received(!root.copy-received); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Asked once; nothing is copied until the answer is yes
+    if root.ask-copy: Rectangle {
+        background: #00000080;
+        // Nothing behind the question can be clicked
+        TouchArea { }
+        VerticalLayout {
+            alignment: center;
+            padding: 24px;
+            Rectangle {
+                background: Theme.flyout;
+                border-width: 1px;
+                border-color: Theme.control-edge;
+                border-radius: Theme.radius-card;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    // What it saves you: straight to pasting
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        KeyCap { text: "Ctrl"; }
+                        Text {
+                            text: "+";
+                            font-size: 14px;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        KeyCap { text: "V"; }
+                    }
+                    Text {
+                        text: "Copy what you receive?";
+                        font-size: 18px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "New: files, pictures, text and links can go straight to the clipboard as they arrive, so you can paste them anywhere. This replaces what you had copied.";
+                        font-size: 14px;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        padding-top: 4px;
+                        Btn {
+                            text: "Not now";
+                            clicked => { root.set-copy-received(false); }
+                        }
+                        Btn {
+                            text: "Turn on";
+                            accent: true;
+                            clicked => { root.set-copy-received(true); }
+                        }
+                    }
+                    Caption {
+                        text: "You can change this in Settings.";
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
             }

@@ -15,6 +15,8 @@ const INNER_NAME: &str = "MDnsServer";
 /// How long `Visibility::Temporarily` lasts
 const TICK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the network adapters are looked at for changes
+const NETWORK_CHECK: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -82,7 +84,26 @@ impl MDnsServer {
     }
 
     fn lan_disabled() -> bool {
-        crate::utils::direct_only()
+        crate::utils::hidden_from_lan()
+    }
+
+    /// Start afresh on the current network adapters. The library notices new
+    /// ones only every 30 seconds, and keeps deaf sockets on an adapter that
+    /// went away and came back, as our own network's does.
+    fn restart_daemon(&mut self, visible: bool) -> Result<(), anyhow::Error> {
+        let daemon = ServiceDaemon::new()?;
+        crate::utils::skip_unusable_interfaces(&daemon);
+        let old = std::mem::replace(&mut self.daemon, daemon);
+        // Wait for it, or it logs an error about the missing listener
+        if let Ok(done) = old.shutdown() {
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
+        self.registered
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if visible {
+            self.register_all()?;
+        }
+        Ok(())
     }
 
     fn register_all(&self) -> Result<(), anyhow::Error> {
@@ -122,12 +143,20 @@ impl MDnsServer {
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
-        let monitor = self.daemon.monitor()?;
+        let mut monitor = self.daemon.monitor()?;
         let mut visibility = *self.visibility_receiver.borrow();
         let mut interval = interval_at(Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         // Android only picks up mDNS records it sees while its share sheet is
         // scanning. Re-announce regularly so we don't depend on the BLE trigger.
         let mut reannounce = interval_at(Instant::now() + REANNOUNCE_INTERVAL, REANNOUNCE_INTERVAL);
+        let mut network = interval_at(Instant::now() + NETWORK_CHECK, NETWORK_CHECK);
+        let mut addresses = crate::utils::network_addresses();
+        info!("{INNER_NAME}: network adapters: {addresses:?}");
+        let mut lan = crate::utils::lan_changes();
+        #[cfg(windows)]
+        let mut joined = super::upgrade::joined();
+        #[cfg(not(windows))]
+        let mut joined = tokio::sync::watch::channel(0u64).1;
 
         loop {
             tokio::select! {
@@ -135,10 +164,43 @@ impl MDnsServer {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
                     break;
                 }
+                _ = network.tick() => {
+                    let now = crate::utils::network_addresses();
+                    if now != addresses {
+                        info!("{INNER_NAME}: network adapters now: {now:?}");
+                        addresses = now;
+                        if let Err(e) = self.restart_daemon(visibility != Visibility::Invisible) {
+                            warn!("{INNER_NAME}: couldn't restart on the new network: {e}");
+                            // Try again at the next check
+                            addresses.clear();
+                        }
+                        monitor = self.daemon.monitor()?;
+                    }
+                }
+                // A phone joined our network: the adapter may only now be usable
+                Ok(()) = joined.changed() => {
+                    addresses.clear();
+                }
+                Ok(()) = lan.changed() => {
+                    if visibility == Visibility::Invisible {
+                        continue;
+                    }
+                    let registered = self.registered.load(std::sync::atomic::Ordering::Relaxed);
+                    if Self::lan_disabled() {
+                        info!("{INNER_NAME}: found over Bluetooth only");
+                        self.unregister_all()?;
+                    } else if !registered {
+                        info!("{INNER_NAME}: announcing on the network");
+                        self.register_all()?;
+                    }
+                }
                 _ = reannounce.tick() => {
                     if visibility != Visibility::Invisible {
                         trace!("{INNER_NAME}: periodic re-announce");
-                        self.resend_all()?;
+                        // A failure here (say, a network just went away) must not end the service
+                        if let Err(e) = self.resend_all() {
+                            warn!("{INNER_NAME}: re-announce failed: {e}");
+                        }
                     }
                 }
                 r = monitor.recv_async() => {

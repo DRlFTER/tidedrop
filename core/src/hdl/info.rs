@@ -11,6 +11,8 @@ use crate::utils::RemoteDeviceInfo;
 pub struct InternalFileInfo {
     pub payload_id: i64,
     pub file_url: PathBuf,
+    /// Outgoing only: the folder it was picked in, as the other device is told
+    pub parent_folder: Option<String>,
     pub bytes_transferred: i64,
     pub total_size: i64,
     pub file: Option<File>,

@@ -19,7 +19,9 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::HWND;
 
+use crate::clipboard::Received;
 use crate::dnd;
+use crate::dragout;
 use crate::hub::{Hub, Snapshot, Status, Transfer};
 use crate::system;
 
@@ -66,6 +68,7 @@ struct Tray {
     everyone: CheckMenuItem,
     temporary: CheckMenuItem,
     hidden: CheckMenuItem,
+    folder: MenuItem,
     explorer: CheckMenuItem,
     autostart: CheckMenuItem,
 }
@@ -84,8 +87,11 @@ pub struct Ui {
     waiting_since: RefCell<HashMap<String, Instant>>,
     tray: RefCell<Option<Tray>>,
     timer: Timer,
+    /// The drag under way is of the files waiting here for a device
+    dragging_staged: Cell<bool>,
     /// The Wi-Fi code for our own network, and the text it encodes
     wifi_code: RefCell<Option<(String, slint::Image)>>,
+    quick_share_code: RefCell<Option<(String, slint::Image)>>,
 }
 
 pub fn init(hub: Arc<Hub>) -> Rc<Ui> {
@@ -103,7 +109,9 @@ pub fn init(hub: Arc<Hub>) -> Rc<Ui> {
         waiting_since: RefCell::new(HashMap::new()),
         tray: RefCell::new(None),
         timer: Timer::default(),
+        dragging_staged: Cell::new(false),
         wifi_code: RefCell::new(None),
+        quick_share_code: RefCell::new(None),
     });
     UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
     ui
@@ -156,11 +164,58 @@ fn percent(t: &Transfer) -> u64 {
     }
 }
 
-fn files_label(names: &[String]) -> String {
+fn files_label(names: &[String], has_folder: bool) -> String {
     match names {
         [one] => one.clone(),
+        many if has_folder => format!("{} items", many.len()),
         many => format!("{} files", many.len()),
     }
+}
+
+/// The folder's own name, or all of it for a drive such as D:\
+fn folder_name(folder: &std::path::Path) -> String {
+    folder
+        .file_name()
+        .unwrap_or(folder.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Short enough for the button at the bottom of the window
+fn folder_button(folder: &std::path::Path) -> String {
+    let name = folder_name(folder);
+    if name.chars().count() <= 18 {
+        return name;
+    }
+    let start: String = name.chars().take(17).collect();
+    format!("{}…", start.trim_end())
+}
+
+/// The tray entry that opens the folder. A lone "&" would underline a letter.
+fn open_folder_entry() -> String {
+    let name = folder_name(&rqs_lib::get_download_dir());
+    format!("Open {}", name.replace('&', "&&"))
+}
+
+/// The Win32 window behind a Slint one, once it has been created
+fn hwnd(window: &slint::Window) -> Option<HWND> {
+    window
+        .with_winit_window(|win| match win.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// While our own waiting files are dragged over our window, the UI has to be
+/// told to catch up, so it knows which device is under them. True if they are.
+fn follow_own_drag() -> bool {
+    let mut own = false;
+    with_ui(|ui| own = ui.dragging_staged.get());
+    if own {
+        slint::platform::update_timers_and_animations();
+    }
+    own
 }
 
 fn kind_number(kind: &str) -> i32 {
@@ -261,6 +316,12 @@ impl Ui {
 
     pub fn apply(self: &Rc<Self>, view: Snapshot) {
         *self.view.borrow_mut() = Some(view);
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            let entry = open_folder_entry();
+            if tray.folder.text() != entry {
+                tray.folder.set_text(entry);
+            }
+        }
         self.refresh_main();
         self.refresh_popup();
         self.update_timer();
@@ -276,6 +337,20 @@ impl Ui {
         w.set_device_name(view.device_name.as_str().into());
         w.set_default_name(view.default_name.as_str().into());
         w.set_direct(view.direct);
+        w.set_copy_received(view.copy_received == Some(true));
+        w.set_ask_copy(view.copy_received.is_none());
+        let folder = rqs_lib::get_download_dir();
+        w.set_folder_name(folder_button(&folder).into());
+        w.set_folder_path(folder.to_string_lossy().as_ref().into());
+        w.set_folder_custom(view.save_folder.is_some());
+        // Picked, but not there any more
+        let missing = view.save_folder.as_deref().filter(|chosen| *chosen != folder);
+        w.set_folder_missing(
+            missing
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .into(),
+        );
         w.set_direct_blocked(view.direct_blocked.unwrap_or_default().into());
         w.set_can_host(view.can_host);
         w.set_can_wake(view.can_wake);
@@ -334,17 +409,30 @@ impl Ui {
         w.set_staged_title(if staged.is_empty() {
             SharedString::new()
         } else {
-            files_label(&names).into()
+            files_label(&names, staged.iter().any(|f| f.folder)).into()
         });
         w.set_staged_detail(
             format!(
-                "{} · Choose a device above",
+                "{} · Choose a device, or drag out",
                 size(staged.iter().map(|f| f.size).sum())
             )
             .into(),
         );
         w.set_notice(view.notice.as_deref().unwrap_or("").into());
 
+        match &view.qr_link {
+            None => w.set_qr_shown(false),
+            Some(link) => {
+                let mut code = self.quick_share_code.borrow_mut();
+                if code.as_ref().map(|(t, _)| t) != Some(link) {
+                    *code = qr_image(link).map(|image| (link.clone(), image));
+                }
+                if let Some((_, image)) = code.as_ref() {
+                    w.set_qr_code(image.clone());
+                }
+                w.set_qr_shown(code.is_some());
+            }
+        }
         match &view.own_network {
             None => w.set_own_network(0),
             Some(network) if !network.ready => w.set_own_network(1),
@@ -405,7 +493,7 @@ impl Ui {
                 .clone()
                 .unwrap_or_else(|| "Some text".to_owned())
         } else {
-            files_label(&t.files)
+            files_label(&t.files, t.has_folder)
         };
 
         let heading = match t.status {
@@ -413,8 +501,17 @@ impl Ui {
             Status::Connecting | Status::Waiting => "is connecting".to_owned(),
             Status::Active => "is sending".to_owned(),
             Status::Done => match &t.text {
-                Some(text) if text.kind == "wifi" => "sent a Wi-Fi network".to_owned(),
-                Some(text) => format!("sent a {}", text.kind),
+                Some(text) => {
+                    let what = match text.kind {
+                        "wifi" => "sent a Wi-Fi network".to_owned(),
+                        kind => format!("sent a {kind}"),
+                    };
+                    match (t.copied, text.kind) {
+                        (false, _) => what,
+                        (true, "wifi") => format!("{what} · password copied"),
+                        (true, _) => format!("{what} · copied"),
+                    }
+                }
                 None => "sent".to_owned(),
             },
             Status::Declined => "was declined".to_owned(),
@@ -479,9 +576,14 @@ impl Ui {
                 }
                 None => {
                     row.phase = CardPhase::File;
-                    row.detail = format!("{} · Saved to Downloads", size(t.total_bytes)).into();
+                    let kept = if t.copied {
+                        "Saved and copied".to_owned()
+                    } else {
+                        format!("Saved to {}", folder_button(&rqs_lib::get_download_dir()))
+                    };
+                    row.detail = format!("{} · {kept}", size(t.total_bytes)).into();
                     row.can_open = t.paths.len() == 1;
-                    if let [path] = t.paths.as_slice() {
+                    if let ([path], false) = (t.paths.as_slice(), t.has_folder) {
                         if let Some(image) = self.thumbnail(path) {
                             row.thumb = image;
                             row.has_thumb = true;
@@ -580,16 +682,31 @@ impl Ui {
         let hub = self.hub.clone();
         w.on_set_direct(move |on| hub.set_direct(on));
         let hub = self.hub.clone();
+        w.on_set_copy_received(move |on| hub.set_copy_received(on));
+        let hub = self.hub.clone();
         w.on_allow_firewall(move || hub.allow_firewall());
         let hub = self.hub.clone();
         w.on_rename(move |name| hub.rename(&name.chars().take(40).collect::<String>()));
-        w.on_open_downloads(|| system::open_folder(&rqs_lib::get_download_dir()));
+        w.on_open_save_folder(|| system::open_folder(&rqs_lib::get_download_dir()));
+        let ui = self.clone();
+        w.on_choose_folder(move || ui.choose_folder());
+        w.on_drag_staged(|| {
+            dragout::from_message_loop(|| with_ui(|ui| ui.drag_staged()));
+        });
+        let hub = self.hub.clone();
+        w.on_copy_staged(move || hub.copy_staged());
+        let hub = self.hub.clone();
+        w.on_reset_folder(move || hub.set_download_folder(None));
         let hub = self.hub.clone();
         w.on_use_own_network(move || hub.start_own_network());
         let hub = self.hub.clone();
         w.on_stop_own_network(move || hub.stop_own_network());
         let hub = self.hub.clone();
         w.on_own_network_faster(move || hub.own_network_faster());
+        let hub = self.hub.clone();
+        w.on_show_qr(move || hub.show_qr());
+        let hub = self.hub.clone();
+        w.on_hide_qr(move || hub.hide_qr());
         let hub = self.hub.clone();
         w.on_paste(move || match system::clipboard_files() {
             Ok(paths) if !paths.is_empty() => hub.add_files(&paths),
@@ -650,13 +767,7 @@ impl Ui {
     /// Files dragged in from Explorer: onto a device sends now, anywhere else
     /// keeps them ready.
     fn accept_files(&self, w: &MainWindow) {
-        let hwnd = w
-            .window()
-            .with_winit_window(|win| match win.window_handle().ok()?.as_raw() {
-                RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-                _ => None,
-            });
-        let Some(Some(hwnd)) = hwnd else {
+        let Some(hwnd) = hwnd(w.window()) else {
             return log::warn!("Can't accept dropped files: the window isn't ready");
         };
 
@@ -676,14 +787,17 @@ impl Ui {
                     w.set_drag_x(x);
                     w.set_drag_y(y);
                     w.set_drag_active(true);
+                    follow_own_drag();
                 }
             }),
             leave: Box::new(move || {
                 if let Some(w) = leave.upgrade() {
                     w.set_drag_active(false);
+                    follow_own_drag();
                 }
             }),
             drop: Box::new(move |paths| {
+                let own = follow_own_drag();
                 let target = weak.upgrade().map(|w| {
                     let target = w.get_drop_target().to_string();
                     w.set_drag_active(false);
@@ -694,10 +808,13 @@ impl Ui {
                 }
                 match target.filter(|t| !t.is_empty()) {
                     Some(device) => {
-                        if let Err(e) = hub.send(&device, Some(paths)) {
+                        // Our own waiting files leave the list, as with a click
+                        if let Err(e) = hub.send(&device, (!own).then_some(paths)) {
                             log::warn!("Couldn't send: {e}");
                         }
                     }
+                    // They're waiting here already
+                    None if own => {}
                     None => hub.add_files(&paths),
                 }
             }),
@@ -751,6 +868,24 @@ impl Ui {
         });
     }
 
+    fn choose_folder(&self) {
+        let dialog = self.main.borrow().as_ref().and_then(|w| {
+            w.window().with_winit_window(|win| {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Save received files to")
+                    .set_directory(rqs_lib::get_download_dir())
+                    .set_parent(win)
+            })
+        });
+        let Some(dialog) = dialog else { return };
+        let hub = self.hub.clone();
+        let _ = slint::spawn_local(async move {
+            if let Some(folder) = dialog.pick_folder().await {
+                hub.set_download_folder(Some(folder.path().to_path_buf()));
+            }
+        });
+    }
+
     fn main_closed(self: &Rc<Self>) {
         // Stop taking files before the window goes
         self.dropping.borrow_mut().take();
@@ -798,12 +933,7 @@ impl Ui {
         w.on_dismiss(move |id| hub.dismiss(id.as_str()));
 
         let hub = self.hub.clone();
-        w.on_copy_text(move |id| {
-            if let Some(text) = hub.secret(id.as_str()) {
-                system::copy_to_clipboard(&text);
-            }
-            hub.dismiss(id.as_str());
-        });
+        w.on_copy_text(move |id| hub.copy_text(id.as_str()));
         let hub = self.hub.clone();
         w.on_open_link(move |id| {
             if let Some(text) = hub.secret(id.as_str()) {
@@ -822,6 +952,11 @@ impl Ui {
             if let Some(path) = ui.first_path(id.as_str()) {
                 system::open_received(std::path::Path::new(&path));
             }
+        });
+
+        w.on_drag_out(|id| {
+            let id = id.to_string();
+            dragout::from_message_loop(move || with_ui(|ui| ui.drag_out(&id)));
         });
 
         let ui = self.clone();
@@ -843,6 +978,62 @@ impl Ui {
             .paths
             .first()
             .cloned()
+    }
+
+    /// The waiting files were pulled on. They can go to a folder or another
+    /// app, or onto a device in this window.
+    fn drag_staged(&self) {
+        let paths: Vec<String> = self
+            .view
+            .borrow()
+            .as_ref()
+            .map(|v| v.staged.iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default();
+        let window = self.main.borrow().as_ref().and_then(|w| hwnd(w.window()));
+        let Some(window) = window else { return };
+        self.dragging_staged.set(true);
+        let done = dragout::start(window, &Received::Files(paths));
+        self.dragging_staged.set(false);
+        if let Err(e) = done {
+            log::warn!("Couldn't drag it out: {e:#}");
+        }
+        // The drag took the button release with it
+        if let Some(w) = self.main.borrow().as_ref() {
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        }
+    }
+
+    /// A card was pulled on: hand what it holds to Windows to drag.
+    fn drag_out(&self, id: &str) {
+        let what = match self.hub.secret(id) {
+            Some(text) => Received::Text {
+                text,
+                private: false,
+            },
+            None => Received::Files(
+                self.view
+                    .borrow()
+                    .as_ref()
+                    .and_then(|v| v.transfers.iter().find(|t| t.id == id))
+                    .map(|t| t.paths.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        let window = self.popup.borrow().as_ref().and_then(|w| hwnd(w.window()));
+        let Some(window) = window else { return };
+        if let Err(e) = dragout::start(window, &what) {
+            log::warn!("Couldn't drag it out: {e:#}");
+        }
+        // The drag took the button release with it
+        if let Some(w) = self.popup.borrow().as_ref() {
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        }
+        // It gets its full time on screen again
+        self.waiting_since
+            .borrow_mut()
+            .insert(id.to_owned(), Instant::now());
     }
 
     /// Bottom-right corner, above the taskbar, where Windows shows its own.
@@ -947,7 +1138,7 @@ impl Ui {
         let everyone = check("everyone", "Visible to everyone", false);
         let temporary = check("temporary", "Visible for 10 minutes", false);
         let hidden = check("hidden", "Hidden", false);
-        let downloads = MenuItem::with_id("downloads", "Open Downloads", true, None);
+        let folder = MenuItem::with_id("folder", open_folder_entry(), true, None);
         let explorer = check(
             "explorer",
             "\"Send with Tidedrop\" in Explorer",
@@ -967,7 +1158,7 @@ impl Ui {
             &temporary,
             &hidden,
             &PredefinedMenuItem::separator(),
-            &downloads,
+            &folder,
             &explorer,
             &autostart,
             &PredefinedMenuItem::separator(),
@@ -1002,6 +1193,7 @@ impl Ui {
             everyone,
             temporary,
             hidden,
+            folder,
             explorer,
             autostart,
         });
@@ -1021,7 +1213,7 @@ impl Ui {
             "everyone" => pick(Visibility::Visible),
             "temporary" => pick(Visibility::Temporarily),
             "hidden" => pick(Visibility::Invisible),
-            "downloads" => system::open_folder(&rqs_lib::get_download_dir()),
+            "folder" => system::open_folder(&rqs_lib::get_download_dir()),
             "explorer" => {
                 if let Some(tray) = self.tray.borrow().as_ref() {
                     if let Err(e) = system::set_explorer_menu(tray.explorer.is_checked()) {

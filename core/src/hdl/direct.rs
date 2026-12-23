@@ -7,6 +7,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +40,17 @@ const SERVICE_UUID_16: [u8; 2] = [0xf3, 0xfe];
 /// AD type "Service Data - 16-bit UUID"
 const SERVICE_DATA: u8 = 0x16;
 const CHUNK: u32 = 16 * 1024;
+
+/// How often the Bluetooth link is checked
+const CHECK_EVERY: Duration = Duration::from_secs(15);
+/// A check this late means the PC was asleep: Windows may have dropped our
+/// beacon and listener without telling us
+const SLEPT_AFTER: Duration = Duration::from_secs(45);
+/// Rebuilt this often while idle, as a safety net for silent failures
+const REFRESH_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// Phones currently connected over Bluetooth
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// The beacon a phone reads to list us: who we are, and where to connect.
 pub fn service_data(endpoint_id: [u8; 4], info: &[u8], bluetooth: [u8; 6]) -> Vec<u8> {
@@ -100,11 +113,13 @@ impl Link {
         >::new(move |_, args| {
             if let Some(args) = args.as_ref() {
                 let socket = args.Socket()?;
+                ACTIVE.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     info!("{INNER_NAME}: phone connected over Bluetooth");
                     if let Err(e) = bridge(socket, local_port) {
                         debug!("{INNER_NAME}: Bluetooth connection ended: {e}");
                     }
+                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Ok(())
@@ -141,12 +156,25 @@ impl Link {
             BluetoothLEAdvertisementDataSection::Create(SERVICE_DATA, &writer.DetachBuffer()?)?;
 
         let publisher = BluetoothLEAdvertisementPublisher::new()?;
+        super::blea_windows::log_refusals(&publisher, INNER_NAME);
         // The beacon is too long for the classic 31 byte advert
         publisher.SetUseExtendedAdvertisement(true)?;
         publisher.Advertisement()?.DataSections()?.Append(&section)?;
         publisher.Start()?;
         self.publisher = Some(publisher);
         Ok(())
+    }
+
+    /// Whether Windows gave up on the beacon (after standby, a Bluetooth
+    /// driver reset, the radio being switched off and on...)
+    fn beacon_is_dead(&self) -> bool {
+        self.publisher.as_ref().is_some_and(|p| match p.Status() {
+            Ok(status) => {
+                status == BluetoothLEAdvertisementPublisherStatus::Aborted
+                    || status == BluetoothLEAdvertisementPublisherStatus::Stopped
+            }
+            Err(_) => true,
+        })
     }
 
     /// Whether the radio really is broadcasting; Start() only queues the request.
@@ -223,43 +251,61 @@ pub async fn run(
     mut renamed: watch::Receiver<()>,
 ) {
     if crate::radio::bluetooth_faked_off() {
+        crate::utils::set_beacon_down(true);
         return;
     }
     let mut link: Option<Link> = None;
-    // Stop retrying after a failure that won't fix itself
+    // Stop retrying after a failure that won't fix itself, until the PC wakes up
     let mut failed = false;
+    let mut dirty = true;
+    let mut built = SystemTime::now();
+    let mut last_check = SystemTime::now();
+    let mut check = tokio::time::interval(CHECK_EVERY);
 
     loop {
-        let visible = *visibility.borrow_and_update() != Visibility::Invisible;
-        renamed.borrow_and_update();
+        if dirty {
+            dirty = false;
+            let visible = *visibility.borrow_and_update() != Visibility::Invisible;
+            renamed.borrow_and_update();
 
-        if !visible {
-            link = None;
-            failed = false;
-        } else if !failed {
-            if link.is_none() {
-                match Link::start(local_port).await {
-                    Ok(started) => link = Some(started),
-                    Err(e) => {
-                        warn!("{INNER_NAME}: can't accept phones over Bluetooth: {e}");
-                        failed = true;
-                    }
-                }
-            }
-            if let Some(active) = link.as_mut() {
-                match active.advertise(endpoint_id) {
-                    Ok(()) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        if active.beacon_is_on() {
-                            info!("{INNER_NAME}: reachable over Bluetooth");
-                        } else {
-                            warn!("{INNER_NAME}: the Bluetooth beacon isn't broadcasting");
+            if !visible {
+                link = None;
+                failed = false;
+            } else if !failed {
+                if link.is_none() {
+                    match Link::start(local_port).await {
+                        Ok(started) => {
+                            link = Some(started);
+                            built = SystemTime::now();
+                        }
+                        Err(e) => {
+                            warn!("{INNER_NAME}: can't accept phones over Bluetooth: {e}");
+                            failed = true;
+                            crate::utils::set_beacon_down(true);
                         }
                     }
-                    Err(e) => {
-                        warn!("{INNER_NAME}: can't send the Bluetooth beacon: {e}");
-                        link = None;
-                        failed = true;
+                }
+                if let Some(active) = link.as_mut() {
+                    match active.advertise(endpoint_id) {
+                        Ok(()) => {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            let on = active.beacon_is_on();
+                            crate::utils::set_beacon_down(!on);
+                            if on {
+                                info!("{INNER_NAME}: reachable over Bluetooth");
+                            } else {
+                                warn!(
+                                    "{INNER_NAME}: the Bluetooth beacon isn't broadcasting ({})",
+                                    crate::radio::bluetooth_abilities()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!("{INNER_NAME}: can't send the Bluetooth beacon: {e}");
+                            link = None;
+                            failed = true;
+                            crate::utils::set_beacon_down(true);
+                        }
                     }
                 }
             }
@@ -267,8 +313,40 @@ pub async fn run(
 
         tokio::select! {
             _ = ctk.cancelled() => break,
-            r = visibility.changed() => if r.is_err() { break },
-            r = renamed.changed() => if r.is_err() { break },
+            r = visibility.changed() => {
+                if r.is_err() { break }
+                dirty = true;
+            }
+            r = renamed.changed() => {
+                if r.is_err() { break }
+                dirty = true;
+            }
+            _ = check.tick() => {
+                let now = SystemTime::now();
+                let slept = now.duration_since(last_check).is_ok_and(|gap| gap > SLEPT_AFTER);
+                last_check = now;
+
+                let visible = *visibility.borrow() != Visibility::Invisible;
+                if !visible || ACTIVE.load(Ordering::SeqCst) > 0 {
+                    // Nothing to keep alive, or a phone is mid-transfer
+                    continue;
+                }
+                // It may have started late, or died quietly
+                if let Some(active) = link.as_ref() {
+                    crate::utils::set_beacon_down(!active.beacon_is_on());
+                }
+                let stale = now.duration_since(built).is_ok_and(|age| age > REFRESH_AFTER);
+                let dead = link.as_ref().is_some_and(Link::beacon_is_dead);
+                if slept || dead || stale {
+                    info!(
+                        "{INNER_NAME}: rebuilding the Bluetooth link ({})",
+                        if slept { "the PC woke up" } else if dead { "the beacon stopped" } else { "routine refresh" }
+                    );
+                    link = None;
+                    failed = false;
+                    dirty = true;
+                }
+            }
         }
     }
 }

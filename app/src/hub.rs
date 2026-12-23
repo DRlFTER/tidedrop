@@ -2,7 +2,7 @@
 //! snapshot; they only draw it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
 
+use crate::clipboard::{self, Received};
 use crate::firewall;
 use crate::system;
 
@@ -86,6 +87,10 @@ pub struct Transfer {
     pub text: Option<TextCard>,
     /// Pausing this PC's Wi-Fi would make this incoming transfer much faster
     pub wifi_pause: Option<rqs_lib::channel::WifiPause>,
+    /// At least one of the incoming items is a folder
+    pub has_folder: bool,
+    /// What was received is on the clipboard, ready to paste
+    pub copied: bool,
 }
 
 #[derive(Clone)]
@@ -93,6 +98,7 @@ pub struct FileItem {
     pub path: String,
     pub name: String,
     pub size: u64,
+    pub folder: bool,
 }
 
 /// This PC's own Wi-Fi network, for a phone that shares no network with it
@@ -116,6 +122,10 @@ pub struct Snapshot {
     pub default_name: String,
     /// Phones connect over Bluetooth and the transfer uses our own Wi-Fi network
     pub direct: bool,
+    /// What arrives goes on the clipboard; `None` until the user has been asked
+    pub copy_received: Option<bool>,
+    /// The folder picked for received files; `None` for Downloads
+    pub save_folder: Option<PathBuf>,
     /// What this PC lacks for the direct link; the switch is off and greyed out
     pub direct_blocked: Option<&'static str>,
     /// This PC has Wi-Fi Direct, so it can host its own network
@@ -132,6 +142,8 @@ pub struct Snapshot {
     pub staged: Vec<FileItem>,
     pub notice: Option<String>,
     pub own_network: Option<OwnNetwork>,
+    /// The link to show as a QR code, for a phone to scan
+    pub qr_link: Option<String>,
 }
 
 struct Model {
@@ -201,6 +213,8 @@ impl Hub {
                     device_name: rqs_lib::device_name(),
                     default_name: rqs_lib::default_device_name(),
                     direct: system::saved_direct(),
+                    copy_received: system::saved_copy_received(),
+                    save_folder: system::saved_download_folder(),
                     direct_blocked: None,
                     can_host: true,
                     can_wake: true,
@@ -212,6 +226,7 @@ impl Hub {
                     staged: Vec::new(),
                     notice: None,
                     own_network: None,
+                    qr_link: None,
                 },
                 secrets: HashMap::new(),
                 searching: false,
@@ -279,7 +294,7 @@ impl Hub {
         });
     }
 
-    fn apply(&self, message: ChannelMessage) {
+    fn apply(self: &Arc<Self>, message: ChannelMessage) {
         if message.direction != ChannelDirection::LibToFront {
             return;
         }
@@ -287,6 +302,7 @@ impl Hub {
         let meta = message.meta.unwrap_or_default();
         let id = message.id;
 
+        let mut received = None;
         let progress_only = {
             let mut model = self.model();
 
@@ -328,6 +344,19 @@ impl Hub {
                         };
                         model.network_until = Some(Instant::now() + wait);
                     }
+                    // Just arrived: it goes on the clipboard, if the user wants that
+                    let copy = model.view.copy_received == Some(true);
+                    let t = &model.view.transfers[index];
+                    if copy && t.incoming && after == Status::Done && before != after {
+                        received = match &secret {
+                            Some(text) => Some(Received::Text {
+                                text: text.clone(),
+                                private: t.text.as_ref().is_some_and(|c| c.kind == "wifi"),
+                            }),
+                            None => (!t.paths.is_empty()).then(|| Received::Files(t.paths.clone())),
+                        }
+                        .map(|what| (id.clone(), what));
+                    }
                     if let Some(secret) = secret {
                         model.secrets.insert(id, secret);
                     }
@@ -342,6 +371,26 @@ impl Hub {
             self.release_network_if_idle();
             self.publish();
         }
+        if let Some((id, what)) = received {
+            self.put_on_clipboard(id, what);
+        }
+    }
+
+    /// Off the event loop: a photo has to be decoded first, and another app
+    /// may be holding the clipboard.
+    fn put_on_clipboard(self: &Arc<Self>, id: String, what: Received) {
+        let hub = self.clone();
+        self.runtime.spawn_blocking(move || {
+            if let Err(e) = clipboard::put(&what) {
+                log::warn!("Couldn't copy what was received: {e:#}");
+                return;
+            }
+            for t in hub.model().view.transfers.iter_mut() {
+                // Only the latest one is still on it
+                t.copied = t.id == id;
+            }
+            hub.publish();
+        });
     }
 
     /// Put up this PC's own Wi-Fi network for a phone that isn't on the same
@@ -515,6 +564,28 @@ impl Hub {
         self.publish();
     }
 
+    /// Show the code a phone scans to appear here without Bluetooth.
+    pub fn show_qr(&self) {
+        let started = rqs_lib::qr::start();
+        {
+            let mut model = self.model();
+            match started {
+                Ok(link) => model.view.qr_link = Some(link),
+                Err(e) => {
+                    log::error!("Couldn't make a QR code: {e:#}");
+                    model.view.notice = Some("Couldn't make a QR code.".to_owned());
+                }
+            }
+        }
+        self.publish();
+    }
+
+    /// The code goes, but a phone that already scanned it stays known.
+    pub fn hide_qr(&self) {
+        self.model().view.qr_link = None;
+        self.publish();
+    }
+
     /// The window is closed and nothing is being sent: the network can go.
     fn release_network_if_idle(&self) {
         let idle = {
@@ -660,8 +731,58 @@ impl Hub {
         self.publish();
     }
 
+    /// Ctrl+C: the files waiting for a device, as if copied in Explorer.
+    pub fn copy_staged(self: &Arc<Self>) {
+        let paths: Vec<String> = self.model().view.staged.iter().map(|f| f.path.clone()).collect();
+        if !paths.is_empty() {
+            // No card has what's on the clipboard now
+            self.put_on_clipboard(String::new(), Received::Files(paths));
+        }
+    }
+
+    /// The card's Copy button.
+    pub fn copy_text(&self, id: &str) {
+        let what = {
+            let model = self.model();
+            let private = model
+                .view
+                .transfers
+                .iter()
+                .any(|t| t.id == id && t.text.as_ref().is_some_and(|c| c.kind == "wifi"));
+            model.secrets.get(id).map(|text| Received::Text {
+                text: text.clone(),
+                private,
+            })
+        };
+        if let Some(Err(e)) = what.map(|w| clipboard::put(&w)) {
+            log::warn!("Couldn't copy to the clipboard: {e:#}");
+        }
+        self.dismiss(id);
+    }
+
     pub fn secret(&self, id: &str) -> Option<String> {
         self.model().secrets.get(id).cloned()
+    }
+
+    /// The answer to the first-time question, and the switch in Settings.
+    pub fn set_copy_received(&self, on: bool) {
+        system::save_copy_received(on);
+        self.model().view.copy_received = Some(on);
+        self.publish();
+    }
+
+    /// Where received files go from now on; `None` for Downloads.
+    pub fn set_download_folder(&self, folder: Option<PathBuf>) {
+        {
+            let rqs = self.rqs.lock().unwrap_or_else(|e| e.into_inner());
+            // Picking Downloads itself is the same as picking nothing
+            rqs.set_download_path(None);
+            let folder = folder.filter(|f| *f != rqs_lib::get_download_dir());
+            rqs.set_download_path(folder.clone());
+            system::save_download_folder(folder.as_deref());
+            self.model().view.save_folder = folder;
+        }
+        self.publish();
     }
 
     pub fn set_visibility(&self, visibility: Visibility) {
@@ -685,6 +806,8 @@ impl Hub {
         .await
         .unwrap_or((None, true, true));
         let on = blocked.is_none() && system::saved_direct();
+        // The adapter may claim more than Windows will do
+        let can_wake = can_wake && !*rqs_lib::radio::wake_beacon_failed().borrow();
         {
             let mut model = self.model();
             if model.view.direct == on
@@ -768,20 +891,19 @@ impl Hub {
 
     /// Queue files to be sent to whichever device is picked next.
     pub fn add_files(&self, paths: &[String]) {
+        // Reading a big folder takes a moment, so before the state is locked
+        let found: Vec<_> = paths.iter().map(|p| file_item(p)).collect();
         {
             let mut model = self.model();
             model.view.notice = None;
-            for path in paths {
-                match file_item(path) {
-                    Some(item) => {
+            for item in found {
+                match item {
+                    Ok(item) => {
                         if !model.view.staged.iter().any(|f| f.path == item.path) {
                             model.view.staged.push(item);
                         }
                     }
-                    None => {
-                        model.view.notice =
-                            Some("Folders can't be sent yet. Choose files instead.".to_owned());
-                    }
+                    Err(why) => model.view.notice = Some(why),
                 }
             }
         }
@@ -799,6 +921,13 @@ impl Hub {
 
     /// Send `paths`, or the queued files if none are given, to a nearby device.
     pub fn send(&self, device_id: &str, paths: Option<Vec<String>>) -> Result<(), String> {
+        let mut problem = None;
+        let given: Option<Vec<FileItem>> = paths.map(|paths| {
+            paths
+                .iter()
+                .filter_map(|p| file_item(p).map_err(|why| problem = Some(why)).ok())
+                .collect()
+        });
         let info = {
             let mut model = self.model();
             let device = model
@@ -809,13 +938,9 @@ impl Hub {
                 .cloned()
                 .ok_or("That device is no longer nearby")?;
 
-            let files: Vec<FileItem> = match paths {
-                Some(paths) => paths.iter().filter_map(|p| file_item(p)).collect(),
-                None => model.view.staged.clone(),
-            };
+            let files = given.unwrap_or_else(|| model.view.staged.clone());
             if files.is_empty() {
-                model.view.notice =
-                    Some("Folders can't be sent yet. Choose files instead.".to_owned());
+                model.view.notice = problem;
                 drop(model);
                 self.publish();
                 return Ok(());
@@ -829,7 +954,8 @@ impl Hub {
 
             model.next_id += 1;
             let id = format!("out-{}", model.next_id);
-            model.view.notice = None;
+            // Something left out of the send is still worth saying
+            model.view.notice = problem;
             model
                 .view
                 .transfers
@@ -849,6 +975,8 @@ impl Hub {
                 description: None,
                 text: None,
                 wifi_pause: None,
+                has_folder: false,
+                copied: false,
             });
 
             SendInfo {
@@ -892,21 +1020,38 @@ impl Hub {
                 return;
             }
 
+            // Whether Windows really sends the beacon shows only now
+            let mut wake_failed = rqs_lib::radio::wake_beacon_failed();
             loop {
-                match devices.recv().await {
-                    Ok(found) => hub.device_changed(found),
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
+                tokio::select! {
+                    found = devices.recv() => match found {
+                        Ok(found) => hub.device_changed(found),
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    },
+                    Ok(()) = wake_failed.changed() => {
+                        let failed = *wake_failed.borrow_and_update();
+                        hub.model().view.can_wake = !failed;
+                        hub.publish();
+                    }
                 }
             }
         });
     }
 
     fn device_changed(&self, found: EndpointInfo) {
+        // Scanned the code we're showing: that's the one to send to
+        let mut send_to = None;
         {
             let mut model = self.model();
             if !model.searching {
                 return;
+            }
+            if found.scanned == Some(true) && model.view.qr_link.take().is_some() {
+                log::info!("A device scanned our QR code");
+                if !model.view.staged.is_empty() {
+                    send_to = Some(found.id.clone());
+                }
             }
             let devices = &mut model.view.devices;
             match found.name {
@@ -923,6 +1068,9 @@ impl Hub {
             }
         }
         self.publish();
+        if let Some(Err(e)) = send_to.map(|id| self.send(&id, None)) {
+            log::warn!("Couldn't send after the QR code was scanned: {e}");
+        }
     }
 
     /// The main window closed: stop searching and forget what it was showing.
@@ -934,6 +1082,11 @@ impl Hub {
             model.view.devices.clear();
             model.view.staged.clear();
             model.view.notice = None;
+            model.view.qr_link = None;
+            // A send still connecting has to prove it made the code
+            if !model.view.transfers.iter().any(|t| !t.incoming && !t.status.is_over()) {
+                rqs_lib::qr::stop();
+            }
             model
                 .view
                 .transfers
@@ -952,16 +1105,71 @@ impl Hub {
     }
 }
 
-fn file_item(path: &str) -> Option<FileItem> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    Some(FileItem {
+/// A file or folder ready to send, or what to tell the user about it
+fn file_item(path: &str) -> Result<FileItem, String> {
+    let name = Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let fail = |e: std::io::Error| format!("Couldn't add {name}: {e}");
+
+    let folder = std::fs::metadata(path).map_err(fail)?.is_dir();
+    let files = rqs_lib::files_to_send(Path::new(path)).map_err(fail)?;
+    if files.is_empty() {
+        return Err(format!("{name} is an empty folder."));
+    }
+    let size = files
+        .iter()
+        .map(|(file, _)| std::fs::metadata(file).map_or(0, |m| m.len()))
+        .sum();
+    Ok(FileItem {
         path: path.to_owned(),
-        name: Path::new(path).file_name()?.to_string_lossy().into_owned(),
-        size: meta.len(),
+        name,
+        size,
+        folder,
     })
 }
 
+/// What arrived, as the files and folders now in the download folder: a
+/// received folder is one item, not each file inside it. Also says whether
+/// there is a folder among them.
+fn received_items(paths: &[String], root: &str) -> (Vec<String>, bool) {
+    let mut items: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut has_folder = false;
+    for path in paths {
+        let path = Path::new(path);
+        let item = match path.strip_prefix(root) {
+            Ok(inside) => {
+                let mut parts = inside.components();
+                let first = parts.next().map(|p| Path::new(root).join(p));
+                has_folder |= parts.next().is_some();
+                first.unwrap_or_else(|| path.to_path_buf())
+            }
+            Err(_) => path.to_path_buf(),
+        };
+        if seen.insert(item.clone()) {
+            items.push(item);
+        }
+    }
+    let items = items
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    (items, has_folder)
+}
+
 fn incoming(id: String, meta: &TransferMetadata) -> Transfer {
+    let mut files = meta.files.clone().unwrap_or_default();
+    let (paths, has_folder) = received_items(
+        meta.paths.as_deref().unwrap_or_default(),
+        meta.destination.as_deref().unwrap_or_default(),
+    );
+    if has_folder {
+        files = paths
+            .iter()
+            .filter_map(|p| Some(Path::new(p).file_name()?.to_string_lossy().into_owned()))
+            .collect();
+    }
     Transfer {
         id,
         incoming: true,
@@ -972,14 +1180,16 @@ fn incoming(id: String, meta: &TransferMetadata) -> Transfer {
             .map_or_else(|| "A nearby device".to_owned(), |s| s.name.clone()),
         kind: kind_name(meta.source.as_ref().map(|s| &s.device_type)),
         status: Status::Asking,
-        files: meta.files.clone().unwrap_or_default(),
-        paths: meta.paths.clone().unwrap_or_default(),
+        files,
+        paths,
         total_bytes: meta.total_bytes,
         done_bytes: 0,
         pin: meta.pin_code.clone(),
         description: meta.text_description.clone(),
         text: None,
         wifi_pause: meta.wifi_pause.clone(),
+        has_folder,
+        copied: false,
     }
 }
 

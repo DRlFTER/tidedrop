@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -113,22 +114,52 @@ pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
     URL_SAFE_NO_PAD.encode(endpoint_info(device_type, device_name))
 }
 
-pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
-    let decoded_bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
-    if decoded_bytes.len() < 19 {
+/// What another device says about itself in its mDNS record
+#[derive(Debug, PartialEq)]
+pub struct FoundInfo {
+    pub device_type: DeviceType,
+    /// Absent while the device is hidden
+    pub name: Option<String>,
+    /// Sent after the device scanned a QR code
+    pub qr_data: Option<Vec<u8>>,
+}
+
+pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<FoundInfo, anyhow::Error> {
+    let bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
+    if bytes.len() < 17 {
         return Err(anyhow!("Invalid data length"));
     }
 
-    let device_type = (decoded_bytes[0] >> 1) & 0x7;
-    let name_length = decoded_bytes[17] as usize;
-    if 18 + name_length > decoded_bytes.len() {
-        return Err(anyhow!("Invalid name length"));
+    let device_type = DeviceType::from_raw_value((bytes[0] >> 1) & 0x7);
+    let mut rest = &bytes[17..];
+    let mut name = None;
+    // Bit 4 set means hidden: no name follows
+    if bytes[0] & 0x10 == 0 {
+        let (&length, after) = rest.split_first().ok_or_else(|| anyhow!("No name"))?;
+        let text = after
+            .get(..length as usize)
+            .ok_or_else(|| anyhow!("Invalid name length"))?;
+        name = Some(String::from_utf8(text.to_vec())?);
+        rest = &after[length as usize..];
     }
 
-    let device_name_bytes = &decoded_bytes[18..18 + name_length];
-    let device_name = String::from_utf8(device_name_bytes.to_vec())?;
+    // Then records of type, length, value
+    let mut qr_data = None;
+    while let [kind, length, after @ ..] = rest {
+        let Some(value) = after.get(..*length as usize) else {
+            break;
+        };
+        if *kind == 1 {
+            qr_data = Some(value.to_vec());
+        }
+        rest = &after[*length as usize..];
+    }
 
-    Ok((DeviceType::from_raw_value(device_type), device_name))
+    Ok(FoundInfo {
+        device_type,
+        name,
+        qr_data,
+    })
 }
 
 pub async fn stream_read_exact(
@@ -213,12 +244,14 @@ pub fn gen_random(size: usize) -> Vec<u8> {
     data
 }
 
+/// The folder the user picked, or Downloads if there is none or it's gone (a
+/// drive that was unplugged, say).
 pub fn get_download_dir() -> PathBuf {
     let cdown = CUSTOM_DOWNLOAD.read();
     match cdown {
         Ok(mg) => {
-            if mg.is_some() {
-                return mg.as_ref().unwrap().to_path_buf();
+            if let Some(dir) = mg.as_ref().filter(|dir| dir.is_dir()) {
+                return dir.to_path_buf();
             }
         }
         Err(_) => {
@@ -261,6 +294,127 @@ pub fn sanitize_file_name(name: &str) -> String {
     safe
 }
 
+/// The most files one folder may hold to be sent. They are all listed in a
+/// single message before the transfer starts, which has a size limit.
+pub const MAX_FOLDER_FILES: usize = 5000;
+
+/// How deep incoming folders are followed
+const MAX_FOLDER_DEPTH: usize = 32;
+
+/// The files that sending `path` consists of. A file in a picked folder comes
+/// with the folder it sits in, relative to what was picked and '/'-separated
+/// ("Holiday/Day 1"). Empty folders can't be sent: only files travel.
+pub fn files_to_send(path: &Path) -> std::io::Result<Vec<(PathBuf, Option<String>)>> {
+    use std::io::{Error, ErrorKind};
+
+    let kind = std::fs::metadata(path)?;
+    if kind.is_file() {
+        return Ok(vec![(path.to_path_buf(), None)]);
+    }
+    if !kind.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a file or folder"));
+    }
+    // A whole drive has no name of its own
+    let top = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "a whole drive can't be sent"))?
+        .to_string_lossy()
+        .into_owned();
+
+    let mut found = Vec::new();
+    let mut folders = vec![(path.to_path_buf(), top)];
+    while let Some((folder, inside)) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            // Links and junctions are neither: they can lead anywhere, even in circles
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                folders.push((entry.path(), format!("{inside}/{name}")));
+            } else if kind.is_file() {
+                if found.len() == MAX_FOLDER_FILES {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("it has more than {MAX_FOLDER_FILES} files; zip it first"),
+                    ));
+                }
+                found.push((entry.path(), Some(inside.clone())));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Where each incoming file goes under `root`. `files` holds each file's name
+/// and parent folder as the other device sent them, so neither is trusted as a
+/// path. Nothing that already exists is written over: a taken folder or file
+/// name gets a number in front.
+pub fn plan_destinations(
+    root: &Path,
+    files: &[(&str, &str)],
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    // Windows ignores case, so names that differ only in case collide
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let free = |folder: &Path, name: &str, taken: &HashSet<String>| {
+        let mut dest = folder.join(name);
+        let mut counter = 1;
+        while exists(&dest) || taken.contains(&key(&dest)) {
+            dest = folder.join(format!("{counter}_{name}"));
+            counter += 1;
+        }
+        dest
+    };
+
+    let parents: Vec<Vec<String>> = files
+        .iter()
+        .map(|(_, parent)| {
+            parent
+                .split(['/', '\\'])
+                .filter(|part| !matches!(*part, "" | "." | ".."))
+                .take(MAX_FOLDER_DEPTH)
+                .map(sanitize_file_name)
+                .collect()
+        })
+        .collect();
+
+    // Folders first, so that a loose file can't take a folder's name
+    let mut taken = HashSet::new();
+    let mut tops: HashMap<String, PathBuf> = HashMap::new();
+    let folders: Vec<PathBuf> = parents
+        .iter()
+        .map(|parts| {
+            let Some((top, rest)) = parts.split_first() else {
+                return root.to_path_buf();
+            };
+            let mut folder = tops
+                .entry(top.to_lowercase())
+                .or_insert_with(|| {
+                    let dest = free(root, top, &taken);
+                    taken.insert(key(&dest));
+                    dest
+                })
+                .clone();
+            for part in rest {
+                folder.push(part);
+                taken.insert(key(&folder));
+            }
+            folder
+        })
+        .collect();
+
+    files
+        .iter()
+        .zip(folders)
+        .map(|((name, _), folder)| {
+            let dest = free(&folder, &sanitize_file_name(name), &taken);
+            taken.insert(key(&dest));
+            dest
+        })
+        .collect()
+}
+
 /// Stop mDNS from using link-local (169.254.x.x) addresses. Windows creates
 /// these for its virtual Wi-Fi Direct adapters; a phone can't reach them.
 pub fn skip_unusable_interfaces(daemon: &mdns_sd::ServiceDaemon) {
@@ -283,14 +437,111 @@ static CUSTOM_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(N
 /// over Bluetooth and the transfer moves onto our own Wi-Fi network.
 static DIRECT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn direct_only() -> bool {
+/// The Bluetooth beacon that stands in for the network announcement isn't on air
+static BEACON_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many times this PC's own network is held up for a phone to join
+static HOSTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAN_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+/// Whether to stay off the network so phones use the direct link. Never when
+/// that could leave no way at all to find us: a beacon that isn't broadcasting,
+/// a phone on our own network, or a cable to the router (which a direct link
+/// can't beat, and desktop Bluetooth is often weak).
+pub fn hidden_from_lan() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     // QS_NO_LAN=1 forces it, for testing
-    DIRECT_ONLY.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var_os("QS_NO_LAN").is_some_and(|v| v != "0")
+    if std::env::var_os("QS_NO_LAN").is_some_and(|v| v != "0") {
+        return true;
+    }
+    DIRECT_ONLY.load(Relaxed)
+        && !BEACON_DOWN.load(Relaxed)
+        && HOSTING.load(Relaxed) == 0
+        && !wired()
+}
+
+/// Changes when the answer of [`hidden_from_lan`] may have
+pub(crate) fn lan_changes() -> tokio::sync::watch::Receiver<()> {
+    LAN_CHANGED.subscribe()
 }
 
 pub(crate) fn set_direct_only(on: bool) {
     DIRECT_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn set_beacon_down(down: bool) {
+    if BEACON_DOWN.swap(down, std::sync::atomic::Ordering::Relaxed) != down {
+        LAN_CHANGED.send_replace(());
+    }
+}
+
+/// Held while this PC's own network is up for a phone to join
+#[derive(Debug)]
+pub(crate) struct Hosting(());
+
+impl Hosting {
+    pub(crate) fn new() -> Self {
+        HOSTING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAN_CHANGED.send_replace(());
+        Self(())
+    }
+}
+
+impl Drop for Hosting {
+    fn drop(&mut self) {
+        HOSTING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        LAN_CHANGED.send_replace(());
+    }
+}
+
+/// Whether a network cable is plugged into a real Ethernet adapter
+#[cfg(windows)]
+pub fn wired() -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NdisPhysicalMedium802_3};
+
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut table) }.is_err() {
+        return false;
+    }
+    // The rows follow the count, as many as it says
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<
+                windows::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2,
+            >(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let wired = rows.iter().any(|row| {
+        // Bit 0: the adapter is hardware, not a virtual one
+        row.InterfaceAndOperStatusFlags._bitfield & 1 != 0
+            && row.PhysicalMediumType == NdisPhysicalMedium802_3
+            && row.OperStatus == IfOperStatusUp
+    });
+    unsafe { FreeMibTable(table.cast()) };
+    wired
+}
+
+#[cfg(not(windows))]
+pub fn wired() -> bool {
+    false
+}
+
+/// The addresses other devices could reach us on, for noticing changes
+pub fn network_addresses() -> Vec<(String, Ipv4Addr)> {
+    let mut all: Vec<(String, Ipv4Addr)> = get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => {
+                Some((i.name, ip))
+            }
+            _ => None,
+        })
+        .collect();
+    all.sort();
+    all
 }
 
 /// Longest name we advertise; the encoded form has to fit one mDNS text record
@@ -418,6 +669,61 @@ mod tests {
     }
 
     #[test]
+    fn incoming_folders_stay_inside_and_never_overwrite() {
+        let root = Path::new("dl");
+        // "Photos" is already in the download folder
+        let taken = root.join("Photos");
+        let got = plan_destinations(
+            root,
+            &[
+                ("a.jpg", "Photos"),
+                ("b.jpg", "Photos/Day 1"),
+                ("A.JPG", "Photos"),
+                ("evil.exe", r"..\..\Windows"),
+                ("x.txt", "C:/temp"),
+                ("Windows", ""),
+            ],
+            |p| p == taken,
+        );
+        let photos = root.join("1_Photos");
+        assert_eq!(
+            got,
+            [
+                photos.join("a.jpg"),
+                photos.join("Day 1").join("b.jpg"),
+                photos.join("1_A.JPG"),
+                root.join("Windows").join("evil.exe"),
+                root.join("C_").join("temp").join("x.txt"),
+                root.join("1_Windows"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_is_sent_as_its_files() {
+        let base = std::env::temp_dir().join(format!("tidedrop-test-{}", std::process::id()));
+        let top = base.join("Trip");
+        std::fs::create_dir_all(top.join("Day 1")).unwrap();
+        std::fs::create_dir_all(top.join("empty")).unwrap();
+        std::fs::write(top.join("notes.txt"), "x").unwrap();
+        std::fs::write(top.join("Day 1").join("a.jpg"), "").unwrap();
+
+        let mut got = files_to_send(&top).unwrap();
+        let single = files_to_send(&top.join("notes.txt")).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            got,
+            [
+                (top.join("notes.txt"), Some("Trip".to_owned())),
+                (top.join("Day 1").join("a.jpg"), Some("Trip/Day 1".to_owned())),
+            ]
+        );
+        assert_eq!(single, [(top.join("notes.txt"), None)]);
+    }
+
+    #[test]
     fn custom_names_are_tidied_and_fit_an_mdns_record() {
         assert_eq!(
             clean_device_name("  Study\tPC \n").as_deref(),
@@ -465,7 +771,38 @@ mod tests {
         let info = gen_mdns_endpoint_info(device_type.clone() as u8, device_name);
         let parse_info = parse_mdns_endpoint_info(&info).unwrap();
 
-        assert_eq!(parse_info.1, device_name);
-        assert_eq!(parse_info.0, device_type);
+        assert_eq!(parse_info.name.as_deref(), Some(device_name));
+        assert_eq!(parse_info.device_type, device_type);
+        assert_eq!(parse_info.qr_data, None);
+    }
+
+    #[test]
+    #[ignore = "depends on this PC's network"]
+    fn report_network() {
+        println!("wired: {}", wired());
+        println!("adapters: {:?}", network_addresses());
+    }
+
+    #[test]
+    fn hidden_devices_and_qr_records_are_read() {
+        // Visible phone that scanned: name, then an unknown record, then QR data
+        let mut visible = endpoint_info(1, "Phone");
+        visible.extend_from_slice(&[2, 1, 9, 1, 3, 7, 8, 9]);
+        let got = parse_mdns_endpoint_info(&URL_SAFE_NO_PAD.encode(&visible)).unwrap();
+        assert_eq!(got.name.as_deref(), Some("Phone"));
+        assert_eq!(got.qr_data.as_deref(), Some(&[7, 8, 9][..]));
+
+        // Hidden: no name, the record follows the 16 random bytes
+        let mut hidden = vec![0x10 | (1 << 1)];
+        hidden.extend_from_slice(&[0; 16]);
+        hidden.extend_from_slice(&[1, 2, 4, 5]);
+        let got = parse_mdns_endpoint_info(&URL_SAFE_NO_PAD.encode(&hidden)).unwrap();
+        assert_eq!(got.name, None);
+        assert_eq!(got.qr_data.as_deref(), Some(&[4, 5][..]));
+
+        // Cut off mid-record: keep what was whole
+        hidden.truncate(hidden.len() - 1);
+        let got = parse_mdns_endpoint_info(&URL_SAFE_NO_PAD.encode(&hidden)).unwrap();
+        assert_eq!(got.qr_data, None);
     }
 }

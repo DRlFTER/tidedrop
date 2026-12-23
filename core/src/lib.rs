@@ -26,6 +26,7 @@ pub mod channel;
 mod errors;
 mod hdl;
 mod manager;
+pub mod qr;
 pub mod radio;
 mod utils;
 pub mod wifi;
@@ -37,7 +38,9 @@ pub use manager::SendInfo;
 pub mod own_network {
     pub use crate::hdl::upgrade::{host, joined, set_credentials, Hotspot};
 }
-pub use utils::{default_device_name, device_name, get_download_dir, DeviceType};
+pub use utils::{
+    default_device_name, device_name, files_to_send, get_download_dir, wired, DeviceType,
+};
 
 pub mod sharing_nearby {
     include!(concat!(env!("OUT_DIR"), "/sharing.nearby.rs"));

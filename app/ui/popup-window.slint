@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, Caption, Avatar, Icons } from "components.slint";
+import { Btn, Caption, Avatar, Icons, Draggable } from "components.slint";
 
 export enum CardPhase { asking, working, file, text, over }
 
@@ -39,11 +39,18 @@ component Card inherits Rectangle {
     callback open-link(string);
     callback show-file(string);
     callback open-file(string);
+    callback drag-out(string);
 
     property <bool> shown: false;
     opacity: shown ? 1 : 0;
     animate opacity { duration: 220ms; easing: ease-out; }
     init => { self.shown = true; }
+
+    // What arrived can be dragged from anywhere on its card
+    if root.data.phase == CardPhase.file || root.data.phase == CardPhase.text: Draggable {
+        mouse-cursor: grab;
+        drag => { root.drag-out(root.data.id); }
+    }
 
     VerticalLayout {
         if !root.first: Rectangle {
@@ -248,9 +255,10 @@ component Card inherits Rectangle {
                                 fill: #ffffff;
                             }
                         }
-                        preview-touch := TouchArea {
+                        preview-touch := Draggable {
                             mouse-cursor: pointer;
                             clicked => { root.open-file(root.data.id); }
+                            drag => { root.drag-out(root.data.id); }
                         }
                         accessible-role: button;
                         accessible-label: (root.data.video ? "Play " : "Open ") + root.data.label;
@@ -303,6 +311,7 @@ export component ToastWindow inherits Window {
     callback open-link(string);
     callback show-file(string);
     callback open-file(string);
+    callback drag-out(string);
     /// The window should be this tall
     callback fit(length);
 
@@ -311,6 +320,8 @@ export component ToastWindow inherits Window {
     Flickable {
         content-height: column.preferred-height;
         interactive: true;
+        // Pulling on a card takes it out; the wheel still scrolls
+        mouse-drag-pan-enabled: false;
         column := VerticalLayout {
             for card[i] in root.cards: Card {
                 data: card;
@@ -323,6 +334,7 @@ export component ToastWindow inherits Window {
                 open-link(id) => { root.open-link(id); }
                 show-file(id) => { root.show-file(id); }
                 open-file(id) => { root.open-file(id); }
+                drag-out(id) => { root.drag-out(id); }
             }
         }
     }

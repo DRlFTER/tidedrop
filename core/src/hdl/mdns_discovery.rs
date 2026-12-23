@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
+use tokio::time::{interval_at, Instant};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
@@ -20,7 +22,12 @@ pub struct EndpointInfo {
     pub port: Option<String>,
     pub rtype: Option<DeviceType>,
     pub present: Option<bool>,
+    /// The device scanned the QR code we're showing
+    pub scanned: Option<bool>,
 }
+
+/// How often the search asks the network afresh
+const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 pub struct MDnsDiscovery {
     daemon: ServiceDaemon,
@@ -39,10 +46,15 @@ impl MDnsDiscovery {
         info!("MDnsDiscovery: service starting");
 
         let service_type = "_FC9F5ED42C8A._tcp.local.";
-        let receiver = self.daemon.browse(service_type)?;
+        let mut receiver = self.daemon.browse(service_type)?;
+        // The library asks ever more rarely, so a lost announcement could hide
+        // a device for minutes: start the question over now and then
+        let mut again = interval_at(Instant::now() + ASK_AGAIN, ASK_AGAIN);
 
         // Map with fullname as key and EndpointInfo as value
         let mut cache: HashMap<String, EndpointInfo> = HashMap::new();
+        // Devices already logged as out of reach
+        let mut unreachable: HashSet<String> = HashSet::new();
 
         loop {
             tokio::select! {
@@ -50,81 +62,99 @@ impl MDnsDiscovery {
                     info!("MDnsDiscovery: tracker cancelled, breaking");
                     break;
                 }
+                _ = again.tick() => {
+                    if self.daemon.stop_browse(service_type).is_ok() {
+                        // Hear it stop first, or the library logs an error
+                        while let Ok(event) = receiver.recv_async().await {
+                            if matches!(event, ServiceEvent::SearchStopped(_)) {
+                                break;
+                            }
+                        }
+                    }
+                    receiver = self.daemon.browse(service_type)?;
+                }
                 r = receiver.recv_async() => {
                     match r {
-                        Ok(event) => {
-                            match event {
-                                ServiceEvent::ServiceResolved(info) => {
-                                    let port = info.get_port();
+                        Ok(ServiceEvent::ServiceResolved(info)) => {
+                            let fullname = info.get_fullname().to_string();
+                            let port = info.get_port();
 
-                                    let ip_hash = info.get_addresses_v4();
-                                    if ip_hash.is_empty() {
-                                        continue;
-                                    }
-
-                                    let ip = match ip_hash.iter().next() {
-                                        Some(i) => i,
-                                        None => continue,
-                                    };
-
-                                    // Check that the IP is not a "self IP"
-                                    if !is_not_self_ip(ip) {
-                                        continue;
-                                    }
-
-                                    // Decode the "n" text properties
-                                    let n = match info.get_property("n") {
-                                        Some(_n) => _n,
-                                        None => continue,
-                                    };
-
-                                    // Parse the endpoint info
-                                    let (dt, dn) = match parse_mdns_endpoint_info(n.val_str()) {
-                                        Ok(r) => r,
-                                        Err(_) => continue
-                                    };
-
-                                    let ip_port = format!("{ip}:{port}");
-                                    let fullname = info.get_fullname().to_string();
-                                    let reachable = tokio::time::timeout(
-                                        std::time::Duration::from_secs(2),
-                                        TcpStream::connect(&ip_port),
-                                    )
-                                    .await;
-                                    if matches!(reachable, Ok(Ok(_))) {
-                                        let ei = EndpointInfo {
-                                            fullname: fullname.clone(),
-                                            id: ip_port,
-                                            name: Some(dn),
-                                            ip: Some(ip.to_string()),
-                                            port: Some(port.to_string()),
-                                            rtype: Some(dt),
-                                            present: Some(true),
-                                        };
-                                        info!("ServiceResolved: Resolved a new service: {:?}", ei);
-                                        cache.insert(fullname.clone(), ei.clone());
-                                        let _ = self.sender.send(ei);
-                                    }
-                                }
-                                ServiceEvent::ServiceRemoved(_, fullname) => {
-                                    trace!("ServiceRemoved: checking if should remove {}", fullname);
-                                    // Only remove if it has not been seen in the last cleanup_threshold
-                                    let should_remove = cache.get(&fullname).map(|ei| ei.id.clone());
-
-                                    if let Some(id) = should_remove {
-                                        info!("ServiceRemoved: Remove a previous service: {}", fullname);
-                                        cache.remove(&fullname);
-                                        let _ = self.sender.send(EndpointInfo {
-                                            id,
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                                ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) => {}
-                                _ => {}
+                            // Our own announcement comes back to us
+                            let addresses: Vec<_> = info
+                                .get_addresses_v4()
+                                .into_iter()
+                                .filter(|ip| is_not_self_ip(ip))
+                                .copied()
+                                .collect();
+                            if addresses.is_empty() {
+                                continue;
                             }
-                        },
-                        Err(err) => error!("MDnsDiscovery: error: {}", err),
+
+                            // Decode the "n" text properties
+                            let Some(n) = info.get_property("n") else { continue };
+                            let Ok(found) = parse_mdns_endpoint_info(n.val_str()) else {
+                                continue;
+                            };
+                            let scanned = found.qr_data.as_deref().and_then(crate::qr::matches);
+                            // A hidden device has a name only for who showed it the code
+                            let Some(name) = found
+                                .name
+                                .or_else(|| scanned.as_ref().and_then(|s| s.name.clone()))
+                            else {
+                                continue;
+                            };
+
+                            // A device may list several addresses; not all need work
+                            let mut reached = None;
+                            for ip in &addresses {
+                                let ip_port = format!("{ip}:{port}");
+                                let connect = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    TcpStream::connect(&ip_port),
+                                )
+                                .await;
+                                if matches!(connect, Ok(Ok(_))) {
+                                    reached = Some((*ip, ip_port));
+                                    break;
+                                }
+                            }
+                            let Some((ip, ip_port)) = reached else {
+                                if unreachable.insert(fullname) {
+                                    info!("MDnsDiscovery: found {name} at {addresses:?} port {port}, but can't connect to it");
+                                }
+                                continue;
+                            };
+                            unreachable.remove(&fullname);
+
+                            let ei = EndpointInfo {
+                                fullname: fullname.clone(),
+                                id: ip_port,
+                                name: Some(name),
+                                ip: Some(ip.to_string()),
+                                port: Some(port.to_string()),
+                                rtype: Some(found.device_type),
+                                present: Some(true),
+                                scanned: Some(scanned.is_some()),
+                            };
+                            if cache.insert(fullname, ei.clone()).is_none() {
+                                info!("ServiceResolved: Resolved a new service: {:?}", ei);
+                            }
+                            let _ = self.sender.send(ei);
+                        }
+                        Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                            if let Some(ei) = cache.remove(&fullname) {
+                                info!("ServiceRemoved: Remove a previous service: {}", fullname);
+                                let _ = self.sender.send(EndpointInfo {
+                                    id: ei.id,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!("MDnsDiscovery: error: {}", err);
+                            break;
+                        }
                     }
                 }
             }
@@ -132,7 +162,9 @@ impl MDnsDiscovery {
 
         // Each search makes its own daemon thread, so stop it again
         let _ = self.daemon.stop_browse(service_type);
-        let _ = self.daemon.shutdown();
+        if let Ok(done) = self.daemon.shutdown() {
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
 
         Ok(())
     }

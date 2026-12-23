@@ -5,7 +5,9 @@
 // No console window
 #![windows_subsystem = "windows"]
 
+mod clipboard;
 mod dnd;
+mod dragout;
 mod firewall;
 mod hub;
 mod ipc;
@@ -51,6 +53,7 @@ fn run() -> anyhow::Result<()> {
 
     system::init_logging()?;
     system::adopt_old_settings();
+    system::update_explorer_menu();
 
     // Two worker threads are plenty, and lighter than one per core
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -70,7 +73,8 @@ fn run() -> anyhow::Result<()> {
         windows::Win32::System::Ole::OleInitialize(None)?;
     }
 
-    let mut rqs = RQS::new(system::saved_visibility(), None, None);
+    let folder = system::saved_download_folder();
+    let mut rqs = RQS::new(system::saved_visibility(), None, folder);
     rqs.set_device_name(system::saved_device_name().as_deref());
     rqs.set_direct_only(system::saved_direct());
     let (ssid, password) = system::own_network_credentials();

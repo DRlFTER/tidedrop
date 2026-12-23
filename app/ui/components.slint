@@ -78,6 +78,26 @@ export component Btn inherits Rectangle {
     }
 }
 
+/// Press and pull: what's underneath gets dragged out of the window
+export component Draggable inherits TouchArea {
+    callback drag();
+    /// Once for each press
+    property <bool> dragged;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            self.dragged = false;
+        }
+    }
+    moved => {
+        if (self.pressed && !self.dragged
+                && (Math.abs((self.mouse-x - self.pressed-x) / 1px) > 4
+                    || Math.abs((self.mouse-y - self.pressed-y) / 1px) > 4)) {
+            self.dragged = true;
+            self.drag();
+        }
+    }
+}
+
 /// The round tile behind a device or app icon.
 export component Avatar inherits Rectangle {
     in property <image> icon;

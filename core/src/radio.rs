@@ -93,6 +93,37 @@ pub fn can_wake_phones() -> bool {
     true
 }
 
+static WAKE_FAILED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// True while Windows refuses to send the beacon that wakes phones, whatever
+/// the adapter claims it can do. Found out when a search starts.
+pub fn wake_beacon_failed() -> tokio::sync::watch::Receiver<bool> {
+    WAKE_FAILED.subscribe()
+}
+
+#[cfg(windows)]
+pub(crate) fn set_wake_beacon_failed(failed: bool) {
+    WAKE_FAILED.send_if_modified(|was| std::mem::replace(was, failed) != failed);
+}
+
+/// What the Bluetooth adapter says it can do, for the log. Blocks briefly.
+#[cfg(windows)]
+pub(crate) fn bluetooth_abilities() -> String {
+    use windows::Devices::Bluetooth::BluetoothAdapter;
+
+    let Ok(a) = BluetoothAdapter::GetDefaultAsync().and_then(|op| op.get()) else {
+        return "no Bluetooth adapter".to_owned();
+    };
+    format!(
+        "adapter: LE {:?}, peripheral role {:?}, extended advertising {:?}, offload {:?}",
+        a.IsLowEnergySupported(),
+        a.IsPeripheralRoleSupported(),
+        a.IsExtendedAdvertisingSupported(),
+        a.IsAdvertisementOffloadSupported(),
+    )
+}
+
 /// The phone finds us by an extended Bluetooth LE advert, then connects over
 /// Bluetooth Classic.
 #[cfg(windows)]

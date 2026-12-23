@@ -37,6 +37,8 @@ impl Hub {
                 description: None,
                 text: None,
                 wifi_pause: None,
+                has_folder: false,
+                copied: false,
             };
             m.view.transfers.push(out("o1", "1", Status::Active, 40));
             m.view.transfers.push(out("o2", "2", Status::Waiting, 0));
@@ -67,6 +69,8 @@ impl Hub {
                     secs_shared: 115,
                     secs_paused: 34,
                 }),
+                has_folder: false,
+                copied: status == Status::Done,
             };
             let png = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/icon.png");
             m.view.transfers.push(inc(
@@ -110,6 +114,7 @@ impl Hub {
                 path: "x".into(),
                 name: "report.pdf".into(),
                 size: 2_500_000,
+                folder: false,
             }];
         }
         self.publish();

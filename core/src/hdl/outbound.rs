@@ -42,7 +42,7 @@ use crate::sharing_nearby::{
     file_metadata, paired_key_result_frame, FileMetadata, IntroductionFrame,
 };
 use crate::utils::{
-    aes_cbc_decrypt, aes_cbc_encrypt, encode_point, gen_ecdsa_keypair, gen_random,
+    aes_cbc_decrypt, aes_cbc_encrypt, encode_point, files_to_send, gen_ecdsa_keypair, gen_random,
     hkdf_extract_expand, stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
     PROGRESS_INTERVAL,
 };
@@ -426,6 +426,12 @@ impl OutboundRequest {
                 paired_key_encryption: Some(sharing_nearby::PairedKeyEncryptionFrame {
                     secret_id_hash: Some(gen_random(6)),
                     signed_data: Some(gen_random(72)),
+                    // Lets a phone that scanned our QR code accept by itself
+                    qr_code_handshake_data: self
+                        .state
+                        .auth_string
+                        .as_deref()
+                        .and_then(crate::qr::sign),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -661,69 +667,75 @@ impl OutboundRequest {
         let mut total_to_send = 0;
         // TODO - Handle sending Text
         match &self.payload {
-            OutboundPayload::Files(files) => {
-                for f in files {
-                    let path = Path::new(f);
-                    if !path.is_file() {
-                        warn!("Path is not a file: {}", f);
-                        continue;
+            OutboundPayload::Files(picked) => {
+                for p in picked {
+                    // A folder stands for every file under it
+                    let files = match files_to_send(Path::new(p)) {
+                        Ok(files) => files,
+                        Err(e) => {
+                            error!("Can't send {p}: {e}");
+                            continue;
+                        }
+                    };
+                    for (path, parent_folder) in files {
+                        let file = match File::open(&path) {
+                            Ok(_f) => _f,
+                            Err(e) => {
+                                error!("Failed to open file: {path:?}: {:?}", e);
+                                continue;
+                            }
+                        };
+                        let fmetadata = match file.metadata() {
+                            Ok(_fm) => _fm,
+                            Err(e) => {
+                                error!("Failed to get metadata for: {path:?}: {:?}", e);
+                                continue;
+                            }
+                        };
+
+                        let ftype = mime_guess::from_path(&path)
+                            .first_or_octet_stream()
+                            .to_string();
+
+                        let meta_type = if ftype.starts_with("image/") {
+                            file_metadata::Type::Image
+                        } else if ftype.starts_with("video/") {
+                            file_metadata::Type::Video
+                        } else if ftype.starts_with("audio/") {
+                            file_metadata::Type::Audio
+                        } else if path.extension().unwrap_or_default() == "apk" {
+                            file_metadata::Type::App
+                        } else {
+                            file_metadata::Type::Unknown
+                        };
+
+                        debug!("File type to send: {}", ftype);
+                        let fname = path
+                            .file_name()
+                            .ok_or_else(|| anyhow!("Failed to get file_name for {path:?}"))?;
+                        let fmeta = FileMetadata {
+                            payload_id: Some(rand::rng().random::<i64>()),
+                            name: Some(fname.to_string_lossy().into_owned()),
+                            size: Some(fmetadata.len() as i64),
+                            mime_type: Some(ftype),
+                            r#type: Some(meta_type.into()),
+                            parent_folder: parent_folder.clone(),
+                            ..Default::default()
+                        };
+                        transferred_files.insert(
+                            fmeta.payload_id(),
+                            InternalFileInfo {
+                                payload_id: fmeta.payload_id(),
+                                file_url: path,
+                                parent_folder,
+                                bytes_transferred: 0,
+                                total_size: fmeta.size(),
+                                file: Some(file),
+                            },
+                        );
+                        file_metadata.push(fmeta);
+                        total_to_send += fmetadata.len();
                     }
-
-                    let file = match File::open(f) {
-                        Ok(_f) => _f,
-                        Err(e) => {
-                            error!("Failed to open file: {f}: {:?}", e);
-                            continue;
-                        }
-                    };
-                    let fmetadata = match file.metadata() {
-                        Ok(_fm) => _fm,
-                        Err(e) => {
-                            error!("Failed to get metadata for: {f}: {:?}", e);
-                            continue;
-                        }
-                    };
-
-                    let ftype = mime_guess::from_path(path)
-                        .first_or_octet_stream()
-                        .to_string();
-
-                    let meta_type = if ftype.starts_with("image/") {
-                        file_metadata::Type::Image
-                    } else if ftype.starts_with("video/") {
-                        file_metadata::Type::Video
-                    } else if ftype.starts_with("audio/") {
-                        file_metadata::Type::Audio
-                    } else if path.extension().unwrap_or_default() == "apk" {
-                        file_metadata::Type::App
-                    } else {
-                        file_metadata::Type::Unknown
-                    };
-
-                    info!("File type to send: {}", ftype);
-                    let fname = path
-                        .file_name()
-                        .ok_or_else(|| anyhow!("Failed to get file_name for {f}"))?;
-                    let fmeta = FileMetadata {
-                        payload_id: Some(rand::rng().random::<i64>()),
-                        name: Some(fname.to_os_string().into_string().unwrap()),
-                        size: Some(fmetadata.len() as i64),
-                        mime_type: Some(ftype),
-                        r#type: Some(meta_type.into()),
-                        ..Default::default()
-                    };
-                    transferred_files.insert(
-                        fmeta.payload_id(),
-                        InternalFileInfo {
-                            payload_id: fmeta.payload_id(),
-                            file_url: path.to_path_buf(),
-                            bytes_transferred: 0,
-                            total_size: fmeta.size(),
-                            file: Some(file),
-                        },
-                    );
-                    file_metadata.push(fmeta);
-                    total_to_send += fmetadata.len();
                 }
             }
         }
@@ -779,7 +791,7 @@ impl OutboundRequest {
 
                 // TODO - Handle sending Text
                 let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
-                info!("We are sending: {:?}", ids);
+                debug!("We are sending: {:?}", ids);
                 let mut ids_iter = ids.into_iter();
                 // Loop through all files
                 loop {
@@ -815,7 +827,10 @@ impl OutboundRequest {
                             };
 
                             debug!("> Currently sending {:?}", curr_state.file_url);
-                            if curr_state.bytes_transferred == curr_state.total_size {
+                            // An empty file has nothing to send but its last chunk
+                            if curr_state.bytes_transferred == curr_state.total_size
+                                && curr_state.total_size > 0
+                            {
                                 debug!("File {current} finished");
                                 self.update_state(
                                     |e| {
@@ -832,13 +847,22 @@ impl OutboundRequest {
                                 break;
                             }
 
-                            let mut buffer = vec![0u8; 512 * 1024];
+                            // Never more than was announced, even if the file has grown
+                            let left = (curr_state.total_size - curr_state.bytes_transferred).max(0);
+                            let mut buffer = vec![0u8; (left as u64).min(512 * 1024) as usize];
                             let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
+                            if bytes_read == 0 && left > 0 {
+                                return Err(anyhow!(
+                                    "{:?} got shorter while it was being sent",
+                                    curr_state.file_url
+                                ));
+                            }
 
                             (
                                 InternalFileInfo {
                                     payload_id: curr_state.payload_id,
                                     file_url: curr_state.file_url.clone(),
+                                    parent_folder: curr_state.parent_folder.clone(),
                                     bytes_transferred: curr_state.bytes_transferred,
                                     total_size: curr_state.total_size,
                                     file: None,
@@ -863,46 +887,53 @@ impl OutboundRequest {
                                 .file_url
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned()),
+                            parent_folder: curr_state.parent_folder.clone(),
                             ..Default::default()
                         };
 
-                        let wrapper = location_nearby_connections::OfflineFrame {
-							version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-							v1: Some(location_nearby_connections::V1Frame {
-								r#type: Some(
-									location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-								),
-								payload_transfer: Some(PayloadTransferFrame {
-									packet_type: Some(PacketType::Data.into()),
-									payload_chunk: Some(PayloadChunk {
-										offset: Some(curr_state.bytes_transferred),
-										flags: Some(0),
-										body: Some(buffer[..bytes_read].to_vec()),
-									}),
-									payload_header: Some(payload_header.clone()),
-									..Default::default()
-								}),
-								..Default::default()
-							}),
-						};
+                        if bytes_read > 0 {
+                            let wrapper = location_nearby_connections::OfflineFrame {
+                                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                                v1: Some(location_nearby_connections::V1Frame {
+                                    r#type: Some(
+                                        location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                                    ),
+                                    payload_transfer: Some(PayloadTransferFrame {
+                                        packet_type: Some(PacketType::Data.into()),
+                                        payload_chunk: Some(PayloadChunk {
+                                            offset: Some(curr_state.bytes_transferred),
+                                            flags: Some(0),
+                                            body: Some(buffer[..bytes_read].to_vec()),
+                                        }),
+                                        payload_header: Some(payload_header.clone()),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                }),
+                            };
 
-                        self.encrypt_and_send(&wrapper).await?;
-                        self.update_state(
-                            |e| {
-                                if let Some(mu) = e.transferred_files.get_mut(&current) {
-                                    mu.bytes_transferred += bytes_read as i64;
-                                }
+                            self.encrypt_and_send(&wrapper).await?;
+                            self.update_state(
+                                |e| {
+                                    if let Some(mu) = e.transferred_files.get_mut(&current) {
+                                        mu.bytes_transferred += bytes_read as i64;
+                                    }
 
-                                if let Some(tmd) = e.transfer_metadata.as_mut() {
-                                    tmd.ack_bytes += bytes_read as u64;
-                                }
-                            },
-                            false,
-                        )
-                        .await;
-                        let file_done = curr_state.bytes_transferred + bytes_read as i64
-                            == curr_state.total_size;
-                        self.report_progress(file_done).await;
+                                    if let Some(tmd) = e.transfer_metadata.as_mut() {
+                                        tmd.ack_bytes += bytes_read as u64;
+                                    }
+                                },
+                                false,
+                            )
+                            .await;
+                            // Not forced per file: a folder can hold thousands
+                            let all_out = self
+                                .state
+                                .transfer_metadata
+                                .as_ref()
+                                .is_some_and(|m| m.ack_bytes >= m.total_bytes);
+                            self.report_progress(all_out).await;
+                        }
 
                         // If we just sent the last bytes of the file, mark it as finished
                         if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size
@@ -1098,6 +1129,7 @@ impl OutboundRequest {
                 e.encrypt_key = Some(client_key);
                 e.send_hmac_key = Some(client_hmac_key);
                 e.pin_code = Some(to_four_digit_string(&auth_string));
+                e.auth_string = Some(auth_string.clone());
                 e.encryption_done = true;
 
                 if let Some(ref mut tm) = e.transfer_metadata {
@@ -1302,7 +1334,7 @@ impl OutboundRequest {
     }
 
     /// Tell the front end how many bytes have gone out, at most every
-    /// PROGRESS_INTERVAL unless `now` (a file just completed).
+    /// PROGRESS_INTERVAL unless `now` (everything has gone out).
     async fn report_progress(&mut self, now: bool) {
         let due = self
             .last_progress

@@ -108,6 +108,8 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', Name);
   if PointsHere('Software\Classes\*\shell\' + Name + '\command', '') then
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\' + Name);
+  if PointsHere('Software\Classes\Directory\shell\' + Name + '\command', '') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\' + Name);
   { Also the rule added by the app's own Allow button }
   if IsAdminInstallMode then
     Exec(ExpandConstant('{sys}\netsh.exe'),

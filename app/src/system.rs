@@ -82,7 +82,13 @@ fn shell_open(target: &str) {
 
 pub fn open_folder(path: &Path) {
     if path.is_dir() {
-        shell_open(&path.to_string_lossy());
+        // The closing backslash matters: without it, the shell may run a
+        // "name.bat" lying next to the folder "name"
+        let mut target = path.to_string_lossy().into_owned();
+        if !target.ends_with('\\') {
+            target.push('\\');
+        }
+        shell_open(&target);
     }
 }
 
@@ -97,12 +103,6 @@ pub fn is_web_link(text: &str) -> bool {
 pub fn open_web_link(url: &str) {
     if is_web_link(url) {
         shell_open(url);
-    }
-}
-
-pub fn copy_to_clipboard(text: &str) {
-    if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-        log::warn!("Couldn't copy to the clipboard: {e}");
     }
 }
 
@@ -175,6 +175,55 @@ pub fn save_direct(on: bool) {
     }
 }
 
+const COPY_VALUE: &str = "CopyReceived";
+
+/// Put what arrives on the clipboard. `None` until the user has been asked,
+/// and nothing is copied until they say yes.
+pub fn saved_copy_received() -> Option<bool> {
+    CURRENT_USER
+        .open(SETTINGS_KEY)
+        .and_then(|k| k.get_u32(COPY_VALUE))
+        .ok()
+        .map(|v| v != 0)
+}
+
+pub fn save_copy_received(on: bool) {
+    if let Err(e) = CURRENT_USER
+        .create(SETTINGS_KEY)
+        .and_then(|k| k.set_u32(COPY_VALUE, u32::from(on)))
+    {
+        log::warn!("Couldn't save the clipboard setting: {e}");
+    }
+}
+
+const FOLDER_VALUE: &str = "DownloadFolder";
+
+/// Where received files go. `None` for Downloads.
+pub fn saved_download_folder() -> Option<PathBuf> {
+    CURRENT_USER
+        .open(SETTINGS_KEY)
+        .and_then(|k| k.get_string(FOLDER_VALUE))
+        .ok()
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn save_download_folder(folder: Option<&Path>) {
+    let saved = CURRENT_USER
+        .create(SETTINGS_KEY)
+        .and_then(|key| match folder {
+            Some(folder) => key.set_string(FOLDER_VALUE, &folder.to_string_lossy()),
+            // Not there is the same as removed
+            None => {
+                let _ = key.remove_value(FOLDER_VALUE);
+                Ok(())
+            }
+        });
+    if let Err(e) = saved {
+        log::warn!("Couldn't save the folder: {e}");
+    }
+}
+
 pub fn starts_with_windows() -> bool {
     CURRENT_USER
         .open(RUN_KEY)
@@ -194,29 +243,55 @@ pub fn set_start_with_windows(enable: bool) -> anyhow::Result<()> {
 }
 
 const EXPLORER_KEY: &str = r"Software\Classes\*\shell\Tidedrop";
+/// The same entry on folders
+const EXPLORER_FOLDER_KEY: &str = r"Software\Classes\Directory\shell\Tidedrop";
 
 pub fn in_explorer_menu() -> bool {
     CURRENT_USER.open(EXPLORER_KEY).is_ok()
 }
 
-/// "Send with Tidedrop" when right-clicking files. On Windows 11 it sits
-/// under "Show more options"; the first menu only takes packaged apps.
+/// "Send with Tidedrop" when right-clicking files and folders. On Windows 11 it
+/// sits under "Show more options"; the first menu only takes packaged apps.
 pub fn set_explorer_menu(enable: bool) -> anyhow::Result<()> {
     if !enable {
+        // Not there is the same as removed
+        let _ = CURRENT_USER.remove_tree(EXPLORER_FOLDER_KEY);
         CURRENT_USER.remove_tree(EXPLORER_KEY)?;
         return Ok(());
     }
     let exe = std::env::current_exe()?;
     let exe = exe.display();
-    let key = CURRENT_USER.create(EXPLORER_KEY)?;
-    key.set_string("MUIVerb", "Send with Tidedrop")?;
-    key.set_string("Icon", &format!("\"{exe}\",0"))?;
-    // One launch per selected file; the running app collects them
-    key.set_string("MultiSelectModel", "Player")?;
-    CURRENT_USER
-        .create(format!(r"{EXPLORER_KEY}\command"))?
-        .set_string("", &format!("\"{exe}\" --send \"%1\""))?;
+    for entry in [EXPLORER_KEY, EXPLORER_FOLDER_KEY] {
+        let key = CURRENT_USER.create(entry)?;
+        key.set_string("MUIVerb", "Send with Tidedrop")?;
+        key.set_string("Icon", &format!("\"{exe}\",0"))?;
+        // One launch per selected item; the running app collects them
+        key.set_string("MultiSelectModel", "Player")?;
+        CURRENT_USER
+            .create(format!(r"{entry}\command"))?
+            .set_string("", &format!("\"{exe}\" --send \"%1\""))?;
+    }
     Ok(())
+}
+
+/// Versions up to 1.1.0 added the entry for files only. Add the folder one, if
+/// the files entry is this copy's own.
+pub fn update_explorer_menu() {
+    if CURRENT_USER.open(EXPLORER_FOLDER_KEY).is_ok() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let ours = CURRENT_USER
+        .open(format!(r"{EXPLORER_KEY}\command"))
+        .and_then(|k| k.get_string(""))
+        .is_ok_and(|command| command.starts_with(&format!("\"{}\"", exe.display())));
+    if ours {
+        if let Err(e) = set_explorer_menu(true) {
+            log::warn!("Couldn't add the folder entry to Explorer: {e}");
+        }
+    }
 }
 
 /// `--register-startup` and `--register-explorer`: turn those tray options on
@@ -246,6 +321,9 @@ pub fn show_in_folder(path: &Path) {
 /// Open a received file, but only a kind that can't run code. Anything else is
 /// shown in its folder, so the user decides.
 pub fn open_received(path: &Path) {
+    if path.is_dir() {
+        return open_folder(path);
+    }
     const SAFE: &[&str] = &[
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "mp4", "mov", "mkv", "webm", "mp3",
         "m4a", "wav", "flac", "ogg", "pdf", "txt",
@@ -479,7 +557,12 @@ pub fn clipboard_files() -> anyhow::Result<Vec<String>> {
             .map(|l| l.trim().trim_matches('"').to_owned())
             .filter(|l| !l.is_empty())
             .collect();
-        if !paths.is_empty() && paths.iter().all(|p| Path::new(p).is_file()) {
+        // A full path only: a copied word mustn't pick up a folder of that name
+        let is_item = |p: &String| {
+            let p = Path::new(p);
+            p.is_absolute() && (p.is_file() || (p.is_dir() && p.parent().is_some()))
+        };
+        if !paths.is_empty() && paths.iter().all(is_item) {
             return Ok(paths);
         }
         if !text.trim().is_empty() {
